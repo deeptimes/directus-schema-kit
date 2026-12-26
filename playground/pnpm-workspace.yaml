@@ -6,15 +6,13 @@ trustPolicyExclude:
   - chokidar@4.0.3
   - jose@4.15.9
 
-onlyBuiltDependencies:
-  - argon2
-  - esbuild
-  - isolated-vm
-  - oracledb
-  - protobufjs
-  - sharp
-  - sqlite3
-  - vue-demi
+allowBuilds:
+  argon2@0.44.0: true
+  braintrust: false
+  esbuild@0.28.1: true
+  isolated-vm@7.0.1: true
+  oracledb@6.10.0: true
+  sqlite3@6.0.1: true
 
 patchedDependencies:
   '@directus/schema@14.0.3': ../docs/patches/@directus__schema@14.0.3.patch

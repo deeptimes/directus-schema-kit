@@ -45,7 +45,7 @@ Plan 始终比较完整 Manifest，target.url 仅保留 origin；operation 包�
 
 ## 开发检查
 
-工具链使用 Node.js 22+、TypeScript strict mode、pnpm；CI 的 pnpm 版本为 11.5.2。Directus 认证环境统一见 [兼容性](../user/compatibility.md)。
+工具链使用 Node.js 22+、TypeScript strict mode 和 pnpm。CI 的主项目使用 pnpm 11.5.2，playground 兼容性任务使用 Node.js 26 和 pnpm 12.15.0。依赖升级时同步检查根目录与 playground 各自的 `pnpm-workspace.yaml`，按锁文件版本核对需要安装脚本的依赖。Directus 认证环境见[兼容性](../user/compatibility.md)。
 
 ```bash
 pnpm install
