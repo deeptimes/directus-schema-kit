@@ -22,4 +22,6 @@ export default collection({
 - `seeds/`：严格 JSON seed，每个文件必须包含 `schemaVersion`。
 - `generated/manifest.json`：由 `dsk build` 生成，禁止手工修改。
 
+用 `pnpm dsk status` 检查 Schema 与资源差异。新工作区默认启用本地受管登记，旧项目可先执行 `pnpm dsk resources adopt --dry-run` 预览。请勿提交 `.managed-state.json`。
+
 完整用户文档和 CLI 参考随安装包维护，入口是 `../node_modules/@deeptimes/directus-schema-kit/docs/user/README.md`。`plan/apply` 仅消费 JSON Manifest，不执行 TypeScript DSL。

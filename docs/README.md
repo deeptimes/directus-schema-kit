@@ -8,6 +8,7 @@
 - [架构](./user/architecture.md)：DSK 的定位、分层、状态流、资源分类和跨环境边界。
 - [Schema DSL](./user/schema-dsl.md)：collection、field、relation 和系统资源的公开 API。
 - [CLI 参考](./user/cli-reference.md)：参数、Plan 分类、退出码和 JSON 输出。
+- [离线比较 d6s 快照](./user/offline-comparison.md) 介绍发布前只读检查、SDK 输入和报告。
 - [Manifest 格式 V1](./user/manifest.md)：生成格式、源码摘要和关系展开约束。
 - [兼容性](./user/compatibility.md)：认证环境、字段类型和关系支持范围。
 - [配合 Directus 开发](./user/directus-development.md)：源码与 Data Studio 的分工、日常变更、系统资源和数据初始化。

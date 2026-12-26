@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { syncResources, type ResourceReader, type ResourceWriter } from '../src/resources.js'
-import { ref, systemRef } from '../src/index.js'
-import type { ResourceDefinition, ResourceType } from '../src/types.js'
+import { Ajv2020 } from 'ajv/dist/2020.js'
+import { runResourceSync, syncResources, type ResourceReader, type ResourceWriter } from '../src/resources.js'
+import { env, ref, resource, systemRef } from '../src/index.js'
+import { ManagedResources } from '../src/managed-resources.js'
+import { DirectusWriter } from '../src/directus.js'
+import { validateManifest } from '../src/validate.js'
+import type { Manifest, ResourceDefinition, ResourceType } from '../src/types.js'
 
 class MemoryResources implements ResourceReader, ResourceWriter {
   data = new Map<string, Array<Record<string, unknown>>>()
@@ -73,6 +80,47 @@ test('folder 改名被视为新资源，旧资源保留', async () => {
   assert.equal(store.data.get('folders')?.length, 1)
 })
 
+test('旧 SDK reader 在删除目录时不隐式枚举文件或流程，受管删除必须能核对引用', async (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-folder-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const store = new MemoryResources()
+  const data = { name: 'Media', parent: null, type: 'files' }
+  store.data.set('folders', [{ id: 'media', ...data }])
+  const options = {
+    definitions: definitions({ folders: [{ type: 'folders', key: 'media', delete: true, data }] }),
+    reader: { listSystemResource: async (endpoint: string) => {
+      assert.ok(!['files', 'flows'].includes(endpoint))
+      return store.listSystemResource(endpoint)
+    } },
+    dryRun: true, confirmDestructive: true,
+  }
+  assert.equal((await syncResources(options)).operations[0]?.action, 'delete')
+  await assert.rejects(runResourceSync(options, new ManagedResources(directory, 'dev')), /反向引用读取能力/)
+})
+
+test('创建响应丢失后停止写入，下一次按唯一业务键认领，不重复 POST', async (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-lost-response-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const store = new MemoryResources()
+  const data = { name: 'Media', parent: null, type: 'files' }
+  const writer = new DirectusWriter('http://localhost', undefined, 1000, 3, async () => {
+    await store.createSystemResource('folders', data)
+    throw new TypeError('network failure')
+  }, async () => {})
+  const run = () => runResourceSync({
+    definitions: definitions({ folders: [resource('folders', { key: 'media', data })] }),
+    reader: store, writer,
+  }, new ManagedResources(directory, 'dev'))
+  const first = await run()
+  assert.equal(first.status, 'failed')
+  assert.match(first.failure!.message, /创建结果不确定/)
+  assert.deepEqual(first.completed, [])
+  assert.deepEqual(store.writes, ['create:folders'])
+  assert.equal((await run()).operations[0]?.adopt, true)
+  assert.equal((await run()).operations[0]?.action, 'unchanged')
+  assert.deepEqual(store.writes, ['create:folders'])
+})
+
 test('folders 非法字段或 type 在写入前失败', async () => {
   const store = new MemoryResources()
   await assert.rejects(
@@ -113,6 +161,44 @@ test('presets 按 collection + bookmark + role + user 匹配 global / role / per
   assert.equal(result.operations.some((operation) => operation.id === 'personal'), false)
 })
 
+test('旧模式省略的身份维度按默认值匹配，保留显式个人资源支持', async () => {
+  const store = new MemoryResources()
+  const access = { policy: 'p' }
+  const preset = { collection: 'articles' }
+  const personal = { role: null, user: 'user' }
+  store.data.set('access', [{ id: 1, ...access, ...personal }])
+  store.data.set('presets', [{ id: 2, ...preset, ...personal, bookmark: null }])
+  const sync = (identity: Record<string, string | null>, remove: boolean) => syncResources({
+    definitions: definitions({
+      access: [resource('access', { key: 'grant', data: { ...access, ...identity }, delete: remove })],
+      presets: [resource('presets', { key: 'layout', data: { ...preset, ...identity }, delete: remove })],
+    }), reader: store, writer: store, dryRun: !remove, confirmDestructive: true,
+  })
+  assert.deepEqual((await sync({}, false)).operations.map(op => op.action), ['create', 'create'])
+  assert.deepEqual((await sync({}, true)).operations.map(op => op.action), ['unchanged', 'unchanged'])
+  assert.deepEqual(store.writes, [])
+  assert.deepEqual((await sync(personal, false)).operations.map(op => op.id), [1, 2])
+  store.data.set('presets', [{ id: 3, ...preset, user: null, role: null, bookmark: 'Other' }])
+  await sync({}, true)
+  assert.deepEqual(store.writes, [])
+})
+
+test('旧项目同样阻止在撤销旧 Permission 前绑定 Access，其他策略不受影响', async () => {
+  const store = new MemoryResources()
+  const data = { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] }
+  store.data.set('permissions', [{ id: 1, ...data }])
+  const sync = (policy: string) => syncResources({
+    definitions: definitions({
+      access: [resource('access', { key: 'new', data: { policy, role: null, user: null } })],
+      permissions: [resource('permissions', { key: 'old', data, delete: true })],
+    }), reader: store, writer: store, confirmDestructive: true,
+  })
+  assert.equal((await sync('p')).status, 'blocked')
+  assert.deepEqual(store.writes, [])
+  assert.equal((await sync('other')).status, 'success')
+  assert.deepEqual(store.writes, ['create:access', 'delete:permissions.1'])
+})
+
 test('presets 自然键重复或 user + role 同时非 null 在写入前失败', async () => {
   const store = new MemoryResources()
   await assert.rejects(
@@ -148,6 +234,58 @@ test('settings singleton 只更新声明字段并收敛', async () => {
 
   const converged = await syncResources({ definitions: settingsDefinitions, reader: store, dryRun: true })
   assert.equal(converged.operations[0]?.action, 'unchanged')
+})
+
+for (const mode of ['SDK', 'managed']) {
+  test(`${mode} settings 整体脱敏包含嵌套 env 的变更字段，写入时仍使用真实值`, async (t) => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-redact-'))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const store = new MemoryResources()
+    store.data.set('settings', [{ id: 1, project_name: 'Old', theme_light_overrides: { colors: ['old-private'] } }])
+    const data = { project_name: 'New', theme_light_overrides: { colors: ['blue', { primary: env('PRIMARY') }] } }
+    const options = {
+      definitions: definitions({ settings: [{ type: 'settings', key: 'settings', data }] }),
+      reader: store, writer: store, environment: { PRIMARY: 'new-private' },
+    }
+    for (const dryRun of [true, false]) {
+      const result = mode === 'SDK'
+        ? await syncResources({ ...options, dryRun })
+        : await runResourceSync({ ...options, dryRun }, new ManagedResources(directory, 'dev'))
+      assert.equal(result.status, 'success')
+      assert.deepEqual(result.operations[0]?.changes, [
+        { path: 'project_name', current: 'Old', target: 'New' },
+        { path: 'theme_light_overrides', current: '[REDACTED]', target: '[REDACTED]' },
+      ])
+      assert.doesNotMatch(JSON.stringify(result), /old-private|new-private/)
+    }
+    assert.deepEqual(store.writes, ['update:settings.1'])
+    assert.deepEqual(store.data.get('settings')?.[0]?.theme_light_overrides, { colors: ['blue', { primary: 'new-private' }] })
+  })
+}
+
+test('旧模式和受管同步均隐藏当前或目标中的嵌套凭证，实际 PATCH 使用原值', async (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-sensitive-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const store = new MemoryResources()
+  const old = { id: 1, theme_light_overrides: { api_key: 'fixture-theme' }, project_url: 'https://example.test/?access_token=fixture-url' }
+  const data = { key: 'welcome', language: 'en-US', value: 'Hello' }
+  const target = { theme_light_overrides: null, project_url: 'https://example.test/', theme_dark_overrides: { args: [{ name: 'API Key', value: 'fixture-arg' }] } }
+  const options = {
+    definitions: definitions({
+      settings: [resource('settings', { key: 'settings', data: target })],
+      translations: [resource('translations', { key: 'welcome', data })],
+    }), reader: store, writer: store,
+  }
+  for (const managed of [undefined, new ManagedResources(directory, 'dev')]) {
+    store.data.set('settings', [old])
+    store.data.set('translations', [{ id: 2, ...data, value: 'Authorization: Bearer fixture-old' }])
+    managed?.register('translations', 'welcome', 2, data)
+    const result = await runResourceSync(options, managed)
+    assert.equal(result.status, 'success')
+    assert.doesNotMatch(JSON.stringify(result), /fixture-/)
+    assert.deepEqual(store.data.get('settings')![0], { id: 1, ...target })
+    assert.equal(store.data.get('translations')![0]!.value, 'Hello')
+  }
 })
 
 test('settings 支持 custom_css、module_bar 与 theme overrides', async () => {
@@ -270,6 +408,27 @@ test('权限链校验名称、引用、动作和 admin_access 审查提示', asy
   assert.match(operation?.reason ?? '', /admin_access=true/)
 })
 
+test('policies.ip_access 支持数组、null 和旧字符串，写入后按 Directus 数组收敛', async () => {
+  const store = new MemoryResources()
+  const addresses = ['192.0.2.5', '198.51.100.0/24']
+  const sync = (ip_access: ResourceDefinition['data'][string]) => syncResources({
+    definitions: definitions({ policies: [resource('policies', { key: 'read', data: { name: 'Read', ip_access } })] }),
+    reader: store, writer: store,
+  })
+  await sync(addresses.join(', '))
+  assert.deepEqual(store.data.get('policies')?.[0]?.ip_access, addresses)
+  for (const input of [addresses, addresses.join(',')]) assert.equal((await sync(input)).operations[0]?.action, 'unchanged')
+  await sync(addresses[0]!)
+  assert.deepEqual(store.data.get('policies')?.[0]?.ip_access, [addresses[0]])
+  for (const input of [[], null]) {
+    await sync(input)
+    assert.deepEqual(store.data.get('policies')?.[0]?.ip_access, input)
+  }
+  store.writes.length = 0
+  for (const input of [false, ' ', '192.0.2.5,', [''], [42]]) await assert.rejects(sync(input), /权限链校验失败/)
+  assert.deepEqual(store.writes, [])
+})
+
 test('系统资源按依赖顺序创建并解析稳定引用', async () => {
   const store = new MemoryResources()
   const result = await syncResources({
@@ -325,6 +484,42 @@ test('系统 Public policy 缺失时在写入前失败', async () => {
   assert.deepEqual(store.writes, [])
 })
 
+test('DSL、Manifest V1 和已确认的 SDK 同步都拒绝非布尔 delete', async () => {
+  const store = new MemoryResources()
+  store.listSystemResource = async () => assert.fail('删除意图应在读取前校验')
+  const schema = new Ajv2020({ strict: false }).compile(JSON.parse(readFileSync('schemas/manifest.schema.json', 'utf8')))
+  const manifest: Manifest = {
+    manifestVersion: 1, generator: { name: 'dsk', version: '3.1.0' },
+    source: { algorithm: 'sha256', digest: '0'.repeat(64), files: [] },
+    collections: [], fields: [], relations: [],
+    resources: { folders: [], roles: [], policies: [], access: [], permissions: [], presets: [] },
+  }
+  const rows: ResourceDefinition[] = [
+    { type: 'folders', key: 'folder', data: { name: 'Folder', parent: null } },
+    { type: 'roles', key: 'role', data: { name: 'Role' } },
+    { type: 'policies', key: 'policy', data: { name: 'Policy' } },
+    { type: 'access', key: 'grant', data: { policy: 'p', role: 'r' } },
+    { type: 'permissions', key: 'read', data: { policy: 'p', collection: 'articles', action: 'read' } },
+    { type: 'presets', key: 'preset', data: { collection: 'articles' } },
+  ]
+  for (const row of rows) {
+    const list = manifest.resources[row.type]!
+    list.push({ ...row, delete: false })
+    assert.equal(schema(manifest), true)
+    assert.deepEqual(validateManifest(manifest, {}), [])
+    for (const invalid of ['false', 1, null]) {
+      const item = { ...row, delete: invalid as unknown as boolean }
+      assert.throws(() => resource(row.type, item), /delete/)
+      list[0] = item
+      assert.equal(schema(manifest), false)
+      assert.ok(validateManifest(manifest, {}).some(message => message.includes('delete')))
+      await assert.rejects(syncResources({ definitions: manifest.resources, reader: store, writer: store, confirmDestructive: true }), /delete/)
+    }
+    list.pop()
+  }
+  assert.deepEqual(store.writes, [])
+})
+
 test('显式删除没有确认时整体阻断', async () => {
   const store = new MemoryResources()
   store.data.set('roles', [{ id: 'role-1', name: 'Legacy' }])
@@ -347,6 +542,53 @@ test('重复业务键产生 conflict 且不写入', async () => {
   })
   assert.equal(result.status, 'blocked')
   assert.equal(result.operations[0]?.action, 'conflict')
+})
+
+test('保留项不能引用待删或未声明的依赖，预览和确认执行都在读取前拒绝', async () => {
+  const store = new MemoryResources()
+  store.listSystemResource = async () => assert.fail('依赖校验应在读取前完成')
+  for (const dryRun of [true, false]) {
+    for (const policy of ['policies.legacy', 'policies.absent']) {
+      await assert.rejects(syncResources({
+        definitions: definitions({
+          policies: [{ type: 'policies', key: 'legacy', data: { name: 'Legacy Policy' }, delete: true }],
+          permissions: [{ type: 'permissions', key: 'read', data: { policy: ref(policy), collection: 'articles', action: 'read', fields: ['*'] } }],
+        }),
+        reader: store, writer: store, dryRun, confirmDestructive: true,
+      }), /permissions\.read.*policies\.(legacy|absent)/)
+    }
+  }
+  assert.deepEqual(store.writes, [])
+})
+
+test('关联字段拒绝指向错误类型的 ref 和 systemRef，即使目标资源已声明', async () => {
+  const store = new MemoryResources()
+  store.listSystemResource = async () => assert.fail('关联类型应在读取前校验')
+  const rows: ResourceDefinition[] = [
+    { type: 'folders', key: 'bad', data: { name: 'Child', parent: ref('roles.editor') } },
+    { type: 'roles', key: 'bad', data: { name: 'Child', parent: ref('policies.read') } },
+    { type: 'access', key: 'bad', data: { role: ref('policies.read'), policy: ref('policies.read') } },
+    { type: 'access', key: 'bad', data: { policy: ref('roles.editor') } },
+    { type: 'access', key: 'bad', data: { policy: { $system: 'policies.other' } } },
+    { type: 'permissions', key: 'bad', data: { policy: ref('roles.editor'), collection: 'articles', action: 'read' } },
+    { type: 'presets', key: 'bad', data: { collection: 'articles', role: ref('policies.read') } },
+    { type: 'presets', key: 'bad', data: { collection: 'articles', role: systemRef('policies.public') } },
+  ]
+  for (const row of rows) {
+    const target = definitions({
+      roles: [{ type: 'roles', key: 'editor', data: { name: 'Editor' } }],
+      policies: [{ type: 'policies', key: 'read', data: { name: 'Read' } }],
+    })
+    target[row.type].push(row)
+    await assert.rejects(syncResources({ definitions: target, reader: store, writer: store }), /bad.*引用/)
+  }
+  for (const policy of [{ $system: false }, { $ref: 'policies.read', $system: 'policies.public' }]) {
+    const target = definitions({
+      policies: [{ type: 'policies', key: 'read', data: { name: 'Read' } }],
+      access: [{ type: 'access', key: 'bad', data: { policy } }],
+    })
+    await assert.rejects(syncResources({ definitions: target, reader: store, writer: store }), /权限链校验失败/)
+  }
 })
 
 test('关联资源删除按依赖逆序且不会重复执行', async () => {
@@ -416,6 +658,21 @@ test('无自定义规则的权限和删除操作无需许可预检', async () =>
   assert.deepEqual(store.writes, ['create:permissions', 'delete:permissions.permission-1'])
 })
 
+test('旧版 permissions.fields 字符串统一按 Directus 数组预检、写入和比对', async () => {
+  const store = Object.assign(new MemoryResources(), { getCustomPermissionRulesEnabled: async () => false })
+  const run = (fields: string) => syncResources({ reader: store, writer: store, definitions: definitions({
+    permissions: [resource('permissions', { key: 'read', data: { policy: 'p', collection: 'articles', action: 'read', fields } })],
+  }) })
+  assert.equal((await run('*')).status, 'success')
+  assert.deepEqual(store.data.get('permissions')?.[0]?.fields, ['*'])
+  assert.equal((await run('*')).operations[0]?.action, 'unchanged')
+  await assert.rejects(() => run('title, id'), /custom_permission_rules_enabled/)
+  store.getCustomPermissionRulesEnabled = async () => true
+  await run('title, id')
+  assert.deepEqual(store.data.get('permissions')?.[0]?.fields, ['title', 'id'])
+  assert.equal((await run('title, id')).operations[0]?.action, 'unchanged')
+})
+
 test('权限能力查询失败时 dry-run 也不报告可同步', async () => {
   const store = Object.assign(new MemoryResources(), {
     getCustomPermissionRulesEnabled: async (): Promise<boolean> => { throw new Error('许可查询失败') },
@@ -451,6 +708,17 @@ test('translations 按 key + language 认领、预览差异、原位更新及幂
   assert.equal(repeated.operations.every((item) => item.action === 'unchanged'), true)
   assert.deepEqual(store.writes, ['update:translations.existing-zh', 'create:translations'])
   assert.equal(store.data.get('translations')?.find((row) => row.id === 'foreign')?.value, '保留')
+})
+
+test('translations 敏感同级值只在报告中隐藏，不改变实际更新', async () => {
+  const store = new MemoryResources()
+  const data = { key: 'api_key', language: 'en-US', value: 'abc123' }
+  store.data.set('translations', [{ ...data, value: 'xyz789', id: 'one' }])
+  const result = await syncResources({ reader: store, writer: store, definitions: definitions({
+    translations: [resource('translations', { key: 'api', data })],
+  }) })
+  assert.doesNotMatch(JSON.stringify(result), /abc123|xyz789/)
+  assert.equal(store.data.get('translations')![0]?.value, data.value)
 })
 
 test('translations 重复实例自然键全量阻断，移除声明无隐式删除，显式删除需确认', async () => {

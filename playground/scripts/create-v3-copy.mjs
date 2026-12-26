@@ -2,6 +2,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import path from 'node:path'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 const playground = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -22,7 +23,11 @@ mkdirSync(destination, { recursive: true })
 
 for (const item of ['dsk', 'docs', 'extensions', '.env', '.env.example', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.json', 'README.md']) {
   const source = path.join(playground, item)
-  if (existsSync(source)) cpSync(source, path.join(destination, item), { recursive: true })
+  if (existsSync(source)) cpSync(source, path.join(destination, item), {
+    recursive: true,
+    // 独立数据库必须自行建立本地登记。
+    filter: (file) => !/^\.managed-state\.json(?:\.|$)/.test(path.basename(file)),
+  })
 }
 
 mkdirSync(path.join(destination, 'database'), { recursive: true })
@@ -32,7 +37,6 @@ const packagePath = path.join(destination, 'package.json')
 const packageJson = JSON.parse(readFileSync(packagePath, 'utf8'))
 packageJson.name = 'dsk-v3-playground'
 packageJson.version = '0.0.0'
-packageJson.dependencies = { ...packageJson.dependencies, directus: '12.7.0' }
 packageJson.devDependencies = {
   ...packageJson.devDependencies,
   '@deeptimes/directus-schema-kit': `link:${repository}`,
@@ -77,7 +81,7 @@ const withPort = /^PORT=/m.test(withoutToken) ? withoutToken : `${withoutToken}\
 writeFileSync(envPath, `${withPort.trimEnd()}\n${additions.join('\n')}\n`)
 
 console.log(`已创建 v3 运行时副本: ${destination}`)
-console.log('  Directus: 12.7.0')
+console.log('  Directus: ' + packageJson.dependencies.directus)
 console.log('  DSK: link:' + repository)
 console.log('  DB: ./database/v3.db')
 console.log('  URL: http://127.0.0.1:8056')

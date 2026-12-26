@@ -25,9 +25,11 @@ pnpm dsk [--cwd <path>] [--config <path>] [--format text|json] <command>
 | --- | --- | --- | --- |
 | `init [--dry-run]` | 幂等初始化 `dsk/` 工作区 | 否 | 创建缺失文件 |
 | `build [--check]` | 编译 DSL，生成或检查 Manifest | 否 | 默认写 Manifest |
-| `validate` | 校验配置、Manifest、新鲜度和 seed | 否 | 否 |
+| `validate` | 校验配置、Manifest、DSL 入口摘要和 seed | 否 | 否 |
 | `doctor` | 诊断项目、版本、环境变量和工作区 | 否 | 否 |
 | `plan` | 比较 Manifest 与 Directus 当前状态 | 是，只读 | 否 |
+| `status` | 检查 Manifest 入口摘要、Schema 差异、受管和未声明资源 | 是，只读 | 否 |
+| `resources adopt [--dry-run] [--confirm]` | 认领现有资源并启用受管登记 | 是，只读 | 默认只写本地 |
 | `bootstrap [--dry-run]` | 首次本地初始化：build、validate、apply Schema、resources apply | 是 | 默认写入 |
 | `apply [--dry-run]` | 执行安全的 Schema 创建和更新 | 是 | 默认写入 |
 | `seed [path] [--dry-run\|--plan]` | 校验、规划或幂等应用 seed | `--dry-run` 否，其余是 | 默认写入 |
@@ -37,6 +39,37 @@ pnpm dsk [--cwd <path>] [--config <path>] [--format text|json] <command>
 | `reset [--dry-run] [--confirm] [--admin-user <id>]` | 完整清理开发业务环境，含上传文件 | 是 | 需交互确认或 `--confirm` |
 
 `build --check` 只检查现有 Manifest 是否最新。`bootstrap` 只在本地 dev 使用，按 build → validate → plan → apply → resources apply 执行；任何 Schema 冲突 / dangerous 或 resources 阻断都会停止后续阶段。它不执行 seed，不连接生产，重复执行应收敛为 unchanged。`seed --dry-run` 仅做本地结构校验；要查看实例上的 create/update/unchanged，使用 `seed --plan`。
+
+## 本地受管登记
+
+新工作区默认启用 `managedResources.enabled`。旧配置缺少此项或设为 `false` 时保留原有资源同步行为。旧项目接入前先更新 Manifest，再检查认领范围。
+
+```bash
+pnpm dsk build
+pnpm dsk status
+pnpm dsk resources adopt --dry-run
+pnpm dsk resources adopt
+```
+
+认领成功会启用配置、补齐 `dsk/.gitignore`，并把当前实例的登记保存在 `dsk/.managed-state.json`。团队提交配置和忽略规则，每台电脑独立维护登记。认领不修改 Directus，实际同步仍用 `resources apply` 或 `bootstrap`。
+
+- **日常开发**。创建成功后登记返回的 ID。已有资源业务键唯一、声明属性一致且无身份或授权冲突时，实际同步会自动认领。`status` 与 `--dry-run` 只预览认领。登记丢失后按同样规则恢复。如果准备创建的类型还有未匹配对象，先核对是否改过名。
+- **出现阻断**。先看 `status`。已登记 ID 疑似改名或移动时，恢复原值或先对齐 DSL 和实例，再重新检查。重复匹配、不同声明争用同一 ID 和未确认身份的删除均不可强制认领。
+- **关联身份**。保留项引用的父级、角色和策略必须能按 ID 唯一找到。同批待建对象使用对应类型的 `ref()`。未受管对象用脱敏业务键显示。
+- **新增授权**。新旧项目都先更新或删除同一策略已有的 Permission，确认成功后再新增 Access。否则同步中断时，新绑定可能继续享有旧权限。新建策略、绑定和新规则仍可同批初始化。
+- **匿名访问**。使用 Public 时核对默认策略和唯一的默认匿名 Access，包括直接引用 ID 的情况。内置管理员和 Public 不能按普通资源补建。其他策略上 `role` 和 `user` 同为 `null` 的绑定也影响访客，须显式声明或解除。若要撤销匿名 Access 并修改同一策略的授权或 Permission，先单独撤销并检查成功，再执行变更。
+- **管理员权限**。核对角色自身、每一级 `parent` 和祖先的授权。调整继承时先断开不应提权的下游角色。只要写入途中可能给未核对的子角色提权，预检就会阻断。向实际授予管理员权限的策略新增 Access 时，计划标记 `dangerous: true`。撤销已核对的绑定仍需确认删除，成功后无需重复认领。
+- **个人绑定**。仅指定用户的 Access 不认领，也会阻止其策略提权。若同时指定 `role` 和 `user`，同角色的其他成员也可能获得权限。受管模式会阻断，请在实例中核实并拆分授权。`--confirm` 不能绕过这些检查。
+- **关联删除**。受管模式按实际 ID 检查保留的 Access、Permission、Preset、子角色、子目录及 Settings 引用。删除角色另查 Users、Shares，删除目录另查 Files、Flows。还会通过 `/relations` 核对业务集合和系统集合扩展的外键。仍有引用、无法读取或无法确定时阻断，即使数据库配置为 CASCADE 或 SET NULL。先解除外部引用，再按依赖逆序删除。完整 `reset` 的清理范围不变。
+- **人工复核**。对于未登记对象的属性差异、敏感授权变化、同名替换、资源缺失或实例切换，先用 `resources adopt --confirm --dry-run` 预览整批结果。核对后再执行 `resources adopt --confirm`。预览会保留待复核字段与原因。已确认的 TFA、IP 限制或权限过滤被取消也需要重新复核。关键授权字段不可读时禁止强制认领。缺失项会解除失效登记，下次同步可重建。显式删除仍需 `resources apply --confirm-destructive`。
+- **清理与重建**。`clean` 和 `clear` 保留登记。`reset` 验证成功后仅对最终快照枚举的 Folders、Roles、Policies、Access、Permissions 和 Presets 释放已不存在的 ID，中断时只释放已成功删除的 ID。Settings 和 Translations 的登记保留。若翻译已在 Studio 删除，`status` 仍报告 `missing-managed`，核对后用 `resources adopt --confirm` 解除失效登记，再同步重建。
+- **恢复**。先检查 `completed`、`failure` 和 `notExecuted`。创建请求不会自动重发，响应丢失时记录可能已经存在。先运行 `dsk status` 和 `dsk resources apply --dry-run` 核对业务键、数量及授权，再同步或认领。已完成的变更不自动回滚。登记和授权摘要只跟随成功操作更新，若保存失败需先核实实例。数据库重建导致 `project_id` 改变时先确认切换，保留相同标识的克隆无法仅凭此标识区分。
+
+`pnpm dsk --format json status` 只比较本地开发实例与当前声明，未声明项仅提示，不检查 Seed、业务记录或发布文件。JSON 报告包含 `reportVersion: 1`、`complete`、`blocked`、`binding`、`manifestFresh`、`schema`、`resources` 和 `diagnostics`。
+
+- `manifestFresh: true` 表示 [DSL 入口文件摘要](./manifest.md#新鲜度检查)一致。摘要不符时在连接前以退出码 `2` 拒绝。发布前仍需运行 `dsk build --check`，复查共享模块、依赖与生成器版本对结果的影响。
+- 成功读取但有阻断项时退出码为 `3`。例如 `CUSTOM_RULES_DISABLED` 表示当前许可不支持声明的自定义权限规则。
+- 读取不完整或无法唯一解析 `systemRef('policies.public')` 时退出码为 `4`，报告保留可核对的结果并标记 `complete: false`、`blocked: true`。权限记录数量不符时，`INCOMPLETE_READ` 提供 `expected` 和 `received`，相关声明显示 `unknown`，不会推断为待创建。
 
 ## 开发环境清理
 
@@ -102,9 +135,9 @@ pnpm dsk --format json validate
 | `0` | 成功，且没有阻断差异 |
 | `2` | DSL 构建、Manifest 或数据校验失败 |
 | `3` | 存在 conflict/dangerous，或操作缺少危险确认 |
-| `4` | 连接、执行或清理后验证失败 |
+| `4` | 连接、读取不完整、执行或清理后验证失败，包括各命令抛出的 `CONNECTION_ERROR` |
 | `5` | 配置或项目识别错误 |
 
 Directus v12 的受限权限声明在 `resources apply`（含 dry-run）前检查许可；缺少能力或认证配置时不写入。`seed --plan` 中的 `__dsk_seed_plan__:` ID 是计划占位，不能作为实例 ID 使用。
 
-JSON 输出只在 stdout 产生一个机器可读结果，不包含装饰性文本或凭证。
+JSON 输出只在 stdout 产生一个机器可读结果。Settings 和 Translations 的差异中，当前值或目标值任一侧含环境变量、已识别的敏感参数或嵌套凭证时，两侧都显示 `[REDACTED]`。实际写入仍按声明执行。

@@ -1,6 +1,21 @@
 # 更新记录
 
-> 本文是历史版本记录。当前 v3.1 认证基线是 Directus 12.7.0 + SQLite，见 [Roadmap](../maintainer/roadmap.md) 和 [兼容性](./compatibility.md)。2.3.0 及以前条目中的 Directus 11.17.4 / 12.5.1 是当时环境，不是当前基线。
+> 本文按版本记录变更和当时的验证环境。当前覆盖范围见 [Roadmap](../maintainer/roadmap.md) 和 [兼容性](./compatibility.md)。
+
+## 3.2.0（2026-12-27）
+
+从 3.1.0 升级后，请重新执行 `dsk build`、`dsk build --check` 和 `dsk validate`。已有项目保留原配置。启用受管登记前先用 `dsk status` 和 `dsk resources adopt --dry-run` 核对实例。
+
+- 新增[离线比较 SDK](./offline-comparison.md)。从包根导出 `readValidatedManifest()`、`readD6sSnapshot()`、`compareSnapshot()` 和相关类型。支持双向检查、补充声明、dev 实测属性、官方映射与完整性诊断，沿用 Manifest V1。
+- 新工作区默认启用本地受管登记，旧项目显式认领后接入。`dsk status` 只读，Public 无法解析时保留局部结果。受管预检检查额外匿名访问、继承的管理员权限和删除影响。`reset` 按完整业务键标注来源，仅核销已枚举类型的失效登记。
+- 资源 `delete` 严格校验布尔值。`policies.ip_access` 和 `permissions.fields` 兼容旧字符串与数组。首次确认删除前请阅读[兼容性说明](./compatibility.md)。
+- 按写入顺序检查临时提权，阻止混合角色与用户绑定、撤销匿名绑定同批扩权。成功撤销后更新登记。调整已有 Permission 须先于新增同策略 Access。受管删除检查业务及系统扩展外键。
+- 旧项目按完整身份匹配 Access 和 Preset，核对权限读取总数和待删文件夹的文件、流程引用。创建请求不自动重放，连接错误统一返回 4。CLI 和 SDK 识别嵌套参数与敏感文本。
+- 隐藏 M2A 中间表的多态目标字段，修复 Studio 重新编辑子项时的 `Unexpected Error`。
+- 补充定义保留已有业务键和默认值。版本与 vendor 只采信通过校验的 Schema。来源端独有的隐式授权会标明来源，普通 JSON 中嵌套的环境变量和文本中的敏感赋值不回显。
+- 离线检查识别官方导出的集合分组、显式外键存在性和系统集合的补充关系。来源与声明不符、环境变量未解析、采集不完整、ID 复用或悬空引用会阻断。支持独立目标采集项目和纯 Schema 预览。隐藏未受管资源的敏感标识、嵌套凭证及敏感翻译值。
+- 修复 PostgreSQL 中间表主键 `is_unique` 的二次 plan 误报。检测同名分组与实体表之间的差异，避免在已知 PostgreSQL 环境中把 `string` 外键视为 UUID。
+- 增加 Directus 12.8.0 + PostgreSQL 18.7 / SQLite、官方 CLI 12.5.2 的[隔离验证](../maintainer/v3-test-plan.md#v32-3-离线比较与官方-d6s)。
 
 ## 3.1.0（2026-11-20）
 

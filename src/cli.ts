@@ -5,13 +5,14 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import process from 'node:process'
 import { Command } from 'commander'
-import { applyCommand, bootstrapCommand, buildCommand, clearCommand, cleanupCommand, doctorCommand, initCommand, planCommand, resourcesApplyCommand, seedCommand, validateCommand, type CommandContext } from './commands.js'
+import { applyCommand, bootstrapCommand, buildCommand, clearCommand, cleanupCommand, doctorCommand, initCommand, planCommand, resourcesAdoptCommand, resourcesApplyCommand, seedCommand, statusCommand, validateCommand, type CommandContext } from './commands.js'
 import { DskError } from './errors.js'
 import type { CleanupPlan } from './cleanup.js'
 
 const packageJsonPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json')
 const packageVersion = (JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { version: string }).version
 const program = new Command()
+let inspectionCommand: 'status' | 'resources adopt' | undefined
 
 program
   .name('dsk')
@@ -44,7 +45,7 @@ program.command('build')
   })
 
 program.command('validate')
-  .description('离线校验配置、Manifest、DSL 新鲜度和 seed')
+  .description('离线校验配置、Manifest、DSL 入口文件摘要和 seed')
   .action(async () => {
     const result = await validateCommand(commandContext())
     output({ command: 'validate', ok: true, ...result }, () => console.log(`校验通过：${result.collections} collections，${result.fields} fields，${result.seeds} seed files`))
@@ -75,6 +76,9 @@ program.command('bootstrap')
       console.log(`Apply：${result.apply?.status ?? '未执行'}`)
       console.log(`Resources：${result.resources?.status ?? '未执行'}`)
       if (result.stopped) console.log(`停止阶段：${result.stopped}`)
+      for (const item of result.resources?.operations ?? []) {
+        if (item.action === 'conflict') console.error(`  ${item.type}.${item.key}：${item.reason}`)
+      }
     })
     if (result.status === 'blocked') process.exitCode = 3
     else if (result.status === 'failed') process.exitCode = 4
@@ -126,7 +130,39 @@ program.command('seed [path]')
     if (result.status === 'failed') process.exitCode = 4
   })
 
+program.command('status')
+  .description('只读检查本地 Schema、受管资源和未声明项')
+  .action(async () => {
+    inspectionCommand = 'status'
+    const result = await statusCommand(commandContext())
+    output({ command: 'status', ok: !result.blocked, ...result }, () => {
+      if (!result.enabled) console.log('当前项目尚未启用受管登记，可执行 dsk resources adopt 接入。')
+      console.log('Manifest 入口文件摘要一致，发布前请执行 dsk build --check')
+      printInspection(result)
+      for (const issue of result.diagnostics) {
+        const counts = issue.received === undefined ? '' : `（返回 ${issue.received}，预期 ${issue.expected ?? '未知'}）`
+        console.log(`  ${issue.resource}  ${issue.code}  ${issue.message}${counts}`)
+      }
+    })
+    if (!result.complete) process.exitCode = 4
+    else if (result.blocked) process.exitCode = 3
+  })
+
 const resources = program.command('resources').description('同步 Directus 系统资源')
+resources.command('adopt')
+  .description('将已有资源登记到本地并启用受管保护，不修改 Directus')
+  .option('--dry-run', '仅预览，不修改登记和配置')
+  .option('--confirm', '确认属性差异、同名替换、解除失效登记或切换实例')
+  .action(async (options: { dryRun?: boolean; confirm?: boolean }) => {
+    inspectionCommand = 'resources adopt'
+    const result = await resourcesAdoptCommand(commandContext(), options)
+    output({ command: 'resources adopt', ok: !result.blocked, ...result }, () => {
+      printInspection(result)
+      if (!result.blocked) console.log(result.dryRun ? '仅预览，未修改登记或配置。' : '已保存本地登记并启用受管保护。')
+    })
+    if (result.blocked) process.exitCode = 3
+  })
+
 resources.command('apply')
   .description('规划并同步 Directus 系统资源和访问关系')
   .option('--dry-run', '只输出计划，不写入')
@@ -135,7 +171,7 @@ resources.command('apply')
     const result = await resourcesApplyCommand(commandContext(), options)
     output({ command: 'resources apply', ok: result.status === 'success', ...result }, () => {
       for (const item of result.operations) {
-        console.log(`${item.action.padEnd(9)} ${item.type}.${item.key}${item.reason ? `：${item.reason}` : ''}`)
+        console.log(`${(item.adopt ? 'adopt' : item.action).padEnd(9)} ${item.type}.${item.key}${item.reason ? `：${item.reason}` : ''}`)
         for (const change of item.changes ?? []) console.log(`  ${change.path}: ${JSON.stringify(change.current)} → ${JSON.stringify(change.target)}`)
       }
       console.log(`状态：${result.status}，完成 ${result.completed.length}/${result.operations.filter((item) => item.action !== 'unchanged').length}`)
@@ -217,7 +253,11 @@ try {
   await program.parseAsync(process.argv)
 } catch (error) {
   const details = error instanceof DskError ? error.details : []
-  const payload = { ok: false, code: error instanceof DskError ? error.code : 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error), details }
+  const payload = {
+    ok: false, code: error instanceof DskError ? error.code : 'INTERNAL_ERROR',
+    message: error instanceof Error ? error.message : String(error), details,
+    ...(inspectionCommand ? { command: inspectionCommand, reportVersion: 1, blocked: true, complete: false } : {}),
+  }
   if (program.opts<{ format: string }>().format === 'json') console.log(JSON.stringify(payload))
   else {
     console.error(payload.message)
@@ -242,6 +282,21 @@ function output(value: object, textOutput: () => void): void {
 
 function textFormat(): boolean {
   return program.opts<{ format: string }>().format === 'text'
+}
+
+function printInspection(result: Awaited<ReturnType<typeof resourcesAdoptCommand | typeof statusCommand>>): void {
+  const schema = 'schema' in result ? result.schema : []
+  console.log(`本地登记：${result.binding}`)
+  const saved = 'dryRun' in result && !result.dryRun && !result.blocked
+  for (const item of [...schema, ...result.resources]) {
+    if (item.status === 'unchanged' || item.status === 'managed') continue
+    const fields = item.fields?.length ? ' [' + item.fields.join(', ') + ']' : ''
+    const status = saved && (item.status === 'auto-adoptable' || item.status === 'confirmed') ? 'adopted' : item.status
+    console.log(`  ${status.padEnd(16)} ${item.type}.${item.key}${fields}${item.source ? '  ' + item.source : ''}`)
+    if (item.reason) console.log('    ' + item.reason)
+  }
+  const prefix = 'schema' in result ? `Schema ${schema.length}，` : ''
+  console.log(`${prefix}资源 ${result.resources.length}，${result.blocked ? '存在阻断项' : '无阻断项'}`)
 }
 
 function printCleanupPlan(plan: CleanupPlan): void {
@@ -277,6 +332,7 @@ async function confirmClear(): Promise<boolean> {
 function exitCode(error: unknown): number {
   if (!(error instanceof DskError)) return 4
   if (error.code === 'CONFIG_ERROR') return 5
+  if (error.code === 'CONNECTION_ERROR') return 4
   return 2
 }
 

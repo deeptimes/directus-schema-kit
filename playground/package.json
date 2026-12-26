@@ -16,7 +16,7 @@
     "v3:copy": "node scripts/create-v3-copy.mjs"
   },
   "dependencies": {
-    "directus": "^12.7.0"
+    "directus": "12.8.0"
   },
   "devDependencies": {
     "@deeptimes/directus-schema-kit": "link:..",

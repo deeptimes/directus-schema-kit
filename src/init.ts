@@ -1,9 +1,24 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defaultConfig } from './config.js'
+import { DskError } from './errors.js'
 
 const templateDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../docs/templates/dsk')
+const managedIgnoreRules = ['/.managed-state.json', '/.managed-state.json.*']
+
+export function ensureManagedStateIgnored(directory: string): void {
+  const file = path.join(directory, '.gitignore')
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  if (stat && !stat.isFile()) throw new DskError('受管登记需要普通文件 .gitignore', 'CONFIG_ERROR')
+  const current = stat ? readFileSync(file, 'utf8') : ''
+  const lines = current.split(/\r?\n/)
+  const missing = managedIgnoreRules.filter((rule) => !lines.includes(rule))
+  if (!missing.length) return
+  const eol = current.includes('\r\n') ? '\r\n' : '\n'
+  const separator = current && !current.endsWith('\n') ? eol : ''
+  appendFileSync(file, separator + missing.join(eol) + eol)
+}
 
 function template(name: string): string {
   return readFileSync(path.join(templateDirectory, name), 'utf8')
@@ -95,6 +110,9 @@ export function initializeWorkspace(projectRoot: string, dryRun = false): InitRe
     ['dsk/resources/translations.ts', translationsExample],
     ['dsk/seeds/example/10-example.json', seedExample],
   ])
+  if (!existsSync(path.join(projectRoot, 'dsk/config.json'))) {
+    files.set('dsk/.gitignore', managedIgnoreRules.join('\n') + '\n')
+  }
   const directories = ['dsk/docs', 'dsk/schemas', 'dsk/resources', 'dsk/seeds/example', 'dsk/generated']
   const result: InitResult = { created: [], preserved: [], dryRun }
 

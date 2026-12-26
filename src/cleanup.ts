@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { deleteOrder } from './clear.js'
-import { matchResourceDefinitions } from './resources.js'
+import { roleChain } from './resource-match.js'
+import { matchResourceDefinitions, orderHierarchy } from './resources.js'
 import type { DirectusState, Manifest, ResourceType } from './types.js'
 
 type Row = Record<string, unknown>
@@ -73,16 +74,9 @@ export function createCleanupPlan(options: PlanOptions): CleanupPlan {
   for (const userId of retainedUsers) {
     const user = users.find((row) => row.id === userId)
     if (!user || user.status !== 'active') blockers.push(`保留的管理员 ${userId} 不存在或未激活`)
-    let role = user?.role
-    const visited = new Set<Id>()
-    while (isId(role)) {
-      if (visited.has(role)) { blockers.push(`管理员角色继承存在循环: ${role}`); break }
-      visited.add(role)
-      retainedRoles.add(role)
-      const found = roles.find((row) => row.id === role)
-      if (!found) { blockers.push(`管理员角色不存在: ${role}`); break }
-      role = found.parent
-    }
+    const { path: visited, problem } = roleChain(user?.role ?? null, roles)
+    if (problem) blockers.push('管理员' + problem)
+    for (const role of visited.keys()) retainedRoles.add(role)
     const grants = access.filter((row) => row.user === userId || (isId(row.role) && visited.has(row.role)))
     let admin = false
     for (const grant of grants) {
@@ -296,23 +290,6 @@ function checkRetainedReferences(snapshot: CleanupSnapshot, operations: CleanupO
       if (['roles', 'policies', 'files', 'folders'].some((type) => deleted.has(JSON.stringify([`directus_${type}`, value])))) blockers.push(`保留用户 ${String(row.id)}.${field} 引用待删资源 ${String(value)}`)
     }
   }
-}
-
-function orderHierarchy(rows: Row[], blockers: string[], resource: string): Row[] {
-  const ordered: Row[] = []
-  const visited = new Set<unknown>()
-  const visiting = new Set<unknown>()
-  const visit = (row: Row): void => {
-    if (visited.has(row.id)) return
-    if (visiting.has(row.id)) { blockers.push(`${resource} 存在循环引用: ${String(row.id)}`); return }
-    visiting.add(row.id)
-    for (const child of rows.filter((item) => item.parent === row.id)) visit(child)
-    visiting.delete(row.id)
-    visited.add(row.id)
-    ordered.push(row)
-  }
-  for (const row of rows) visit(row)
-  return ordered
 }
 
 export function primaryKey(state: DirectusState, collection: string): string | undefined {

@@ -1,0 +1,12 @@
+diff --git a/dist/index.js b/dist/index.js
+index fcc0f2d025e0d2316703c64ff8b6510820837da2..878e983e0d245427acaa5899d1f99bc1891823eb 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1696,6 +1696,7 @@
+ 				for (let i = 0; i < indexInfoList.length; i++) {
+ 					if (!indexInfoList[i]?.find((fk) => fk.name === raw.name)) continue;
+ 					if (indexInfoList[i]?.length !== 1 || !indexList[i]) continue;
++					if (indexList[i].partial === 1) continue;
+ 					if (indexList[i].unique === 1) isUniqueColumn = true;
+ 					else if (indexList[i].name.length > 0) isIndexedColumn = true;
+ 					if (isUniqueColumn && isIndexedColumn) break;

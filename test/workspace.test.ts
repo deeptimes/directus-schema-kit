@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { buildCommand, initCommand, validateCommand } from '../src/commands.js'
 import { DskError } from '../src/errors.js'
+import { compareSnapshot, type DirectusSnapshot, type Manifest } from '../src/index.js'
 
 function project(): string {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-test-'))
@@ -19,6 +20,10 @@ test('init 幂等创建工作区并生成初始 Manifest', async () => {
   const second = await initCommand(context, false)
 
   assert.ok(first.created.includes('dsk/config.json'))
+  assert.equal(JSON.parse(readFileSync(path.join(cwd, 'dsk/config.json'), 'utf8')).managedResources.enabled, true)
+  assert.ok(first.created.includes('dsk/.gitignore'))
+  assert.equal(readFileSync(path.join(cwd, 'dsk/.gitignore'), 'utf8'), '/.managed-state.json\n/.managed-state.json.*\n')
+  assert.equal(existsSync(path.join(cwd, 'dsk/.managed-state.json')), false)
   assert.ok(first.created.includes('dsk/docs/README.md'))
   assert.ok(first.created.includes('dsk/docs/ai-guide.md'))
   assert.equal(existsSync(path.join(cwd, '.ai')), false)
@@ -36,6 +41,25 @@ test('init 幂等创建工作区并生成初始 Manifest', async () => {
   assert.equal(manifest.resources.presets.some((item) => item.data.collection === 'directus_presets'), true)
 })
 
+test('旧项目 init 保留配置与忽略规则，显式认领可幂等补齐忽略项', async () => {
+  const cwd = project()
+  const directory = path.join(cwd, 'dsk')
+  mkdirSync(directory)
+  const { defaultConfig } = await import('../src/config.js')
+  const legacy = JSON.stringify({ schemaVersion: 1, paths: defaultConfig.paths })
+  const ignore = path.join(directory, '.gitignore')
+  writeFileSync(path.join(directory, 'config.json'), legacy)
+  writeFileSync(ignore, '/.managed-state.json\r\n/custom')
+  await initCommand({ cwd, packageVersion: '1.0.0' }, false)
+  assert.equal(readFileSync(path.join(directory, 'config.json'), 'utf8'), legacy)
+  assert.equal(readFileSync(ignore, 'utf8'), '/.managed-state.json\r\n/custom')
+
+  const { ensureManagedStateIgnored } = await import('../src/init.js')
+  ensureManagedStateIgnored(directory)
+  ensureManagedStateIgnored(directory)
+  assert.deepEqual(readFileSync(ignore, 'utf8').trim().split(/\r?\n/), ['/.managed-state.json', '/custom', '/.managed-state.json.*'])
+})
+
 test('build --check 和 validate 检测源码新鲜度', async () => {
   const cwd = project()
   const context = { cwd, packageVersion: '1.0.0' }
@@ -48,6 +72,30 @@ test('build --check 和 validate 检测源码新鲜度', async () => {
   writeFileSync(path.join(cwd, 'dsk/schemas/example.ts'), 'export default []\n// changed\n')
   await assert.rejects(() => validateCommand(context), /工作区校验失败/)
   await assert.rejects(() => buildCommand(context, true), /Manifest 与 DSL 源码不一致/)
+})
+
+test('入口摘要不含间接导入，build --check 会重编译并发现共享依赖和生成器版本变化', async () => {
+  const cwd = project()
+  const context = { cwd, packageVersion: '3.1.0' }
+  await initCommand(context, false)
+  const shared = path.join(cwd, 'dsk/shared.ts')
+  writeFileSync(shared, "export const name = 'Editor'\n")
+  writeFileSync(path.join(cwd, 'dsk/resources/extra.ts'),
+    "import { name } from '../shared.ts'\nexport default [{ type: 'roles', key: 'editor', data: { name } }]\n")
+  const { path: file } = await buildCommand(context, false)
+  const before = readFileSync(file, 'utf8')
+  const next = { cwd, packageVersion: '3.2.0' }
+  await assert.rejects(buildCommand(next, true), /Manifest 与 DSL 源码不一致/)
+  writeFileSync(shared, "export const name = 'Author'\n")
+  await validateCommand(context)
+  await assert.rejects(buildCommand(context, true), /Manifest 与 DSL 源码不一致/)
+  assert.equal(readFileSync(file, 'utf8'), before)
+  await buildCommand(next, false)
+  assert.equal((await buildCommand(next, true)).changed, false)
+  const manifest: Manifest = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(manifest.source.digest, JSON.parse(before).source.digest)
+  assert.equal(manifest.manifestVersion, 1)
+  assert.equal(manifest.resources.roles[0]!.data.name, 'Author')
 })
 
 test('init --dry-run 不写入文件', async () => {
@@ -101,6 +149,43 @@ test('build 将 Relation Blueprint 完整展开为无模块 Manifest V1', async 
   assert.equal(manifest.collections.some((item) => item.collection === 'articles_tags'), true)
   assert.equal(manifest.fields.some((item) => item.collection === 'articles' && item.field === 'tags' && item.type === 'alias'), true)
   assert.deepEqual(manifest.relations.map((item) => `${item.collection}.${item.field}`), ['articles_tags.articles_id', 'articles_tags.tags_id'])
+})
+
+test('真实 m2o 构建默认声明 one_field 为 null，只有显式省略后才可由原生步骤补齐', async () => {
+  const cwd = project()
+  const context = { cwd, packageVersion: '1.0.0' }
+  await initCommand(context, false)
+  const alias = { collection: 'directus_users', field: 'member', type: 'alias' as const, meta: { special: ['o2m'] } }
+  const supplements = { fields: [alias], relations: [{ collection: 'members', field: 'user_owner', meta: { one_field: 'member' } }] }
+  for (const omit of [false, true]) {
+    writeFileSync(path.join(cwd, 'dsk/schemas/example.ts'), `
+      import { collection, field } from ${JSON.stringify(path.resolve('src/index.ts'))}
+      const owner = field.m2o('user_owner', { collection: 'directus_users' })
+      if (${omit}) Object.assign(owner.relation!.meta!, { one_field: undefined })
+      export default collection({ name: 'members', label: 'Members', fields: [owner] })
+    `)
+    await buildCommand(context, false)
+    const manifest = JSON.parse(readFileSync(path.join(cwd, 'dsk/generated/manifest.json'), 'utf8')) as Manifest
+    const { collections, fields, relations } = structuredClone(manifest)
+    relations[0]!.meta!.one_field = 'member'
+    const remote: DirectusSnapshot = {
+      schema: {
+        collections: collections.map((row) => ({ ...row })),
+        fields: [...fields.map((row) => ({ ...row })), { ...alias, schema: null }],
+        relations: relations.map((row) => ({ ...row })),
+      },
+      metadata: { vendor: 'postgres', directus: '12.8.0', snapshotVersion: 1, coverage: { schema: 'all', resources: [] } },
+      resources: {}, diagnostics: [],
+    }
+    const check = () => compareSnapshot({ manifest, remote, supplements, scope: { resources: [] } })
+    if (omit) {
+      assert.equal(check().blocked, false)
+      assert.equal(Object.hasOwn(manifest.relations[0]!.meta!, 'one_field'), false)
+    } else {
+      assert.equal(manifest.relations[0]!.meta!.one_field, null)
+      assert.throws(check, /补充定义与声明冲突/)
+    }
+  }
 })
 
 test('跨文件重复 collection 报告全部来源', async () => {

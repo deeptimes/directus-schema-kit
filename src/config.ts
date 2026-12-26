@@ -19,6 +19,7 @@ export const defaultConfig: DskConfig = {
   validation: {
     requireChineseTranslations: false,
   },
+  managedResources: { enabled: true },
   safety: {
     clearEnabled: true,
     environment: 'development',
@@ -52,6 +53,11 @@ export const configJsonSchema = {
     validation: {
       type: 'object', additionalProperties: false,
       properties: { requireChineseTranslations: { type: 'boolean' } },
+    },
+    managedResources: {
+      type: 'object', additionalProperties: false,
+      required: ['enabled'],
+      properties: { enabled: { type: 'boolean' } },
     },
     safety: {
       type: 'object', additionalProperties: false,

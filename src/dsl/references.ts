@@ -22,3 +22,25 @@ export function systemRef(key: SystemResourceKey): SystemResourceReference {
   }
   return { $system: key }
 }
+
+// DSL 标记只占用一个键。普通 JSON 中的同名属性不能遮住相邻的嵌套声明。
+export function isMarker(value: object): value is ResourceReference | EnvReference | { $system: string } {
+  const keys = Object.keys(value)
+  if (keys.length !== 1) return false
+  const key = keys[0]!
+  return ['$ref', '$env', '$system'].includes(key) && typeof (value as Record<string, unknown>)[key] === 'string'
+}
+
+export function collectMarkers(value: unknown): { refs: string[]; env: string[]; systems: string[] } {
+  const result = { refs: [] as string[], env: [] as string[], systems: [] as string[] }
+  const visit = (item: unknown): void => {
+    if (Array.isArray(item)) return item.forEach(visit)
+    if (!item || typeof item !== 'object') return
+    if (!isMarker(item)) return Object.values(item).forEach(visit)
+    if ('$ref' in item) result.refs.push(item.$ref)
+    else if ('$env' in item) result.env.push(item.$env)
+    else result.systems.push(item.$system)
+  }
+  visit(value)
+  return result
+}

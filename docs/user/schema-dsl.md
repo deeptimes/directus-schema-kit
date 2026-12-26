@@ -93,6 +93,8 @@ relation.m2a({ collection: 'articles', field: 'blocks', allowedCollections: ['te
 
 所有由 `relation.m2m()`、`relation.files()`、`relation.m2a()` 和 `relation.translations()` 自动生成的 junction collection 默认隐藏，并通过 `meta.group` 挂载到来源 collection 的下一层。业务人员只通过来源 collection 的 alias 字段维护关系。需要直接维护额外业务字段的中间模型应显式定义为普通 collection，而不是使用自动 junction。
 
+`relation.m2a()` 将多态目标字段（默认 `item`）隐藏，交给 Studio 的 `list-m2a` 维护。已有项目重建 Manifest 后可能出现一项 `meta.hidden` 更新，不改变已有关系和内容。
+
 `relation.files()` 使用 Directus 专用 Files 界面，不按普通 M2M 展示。它默认生成隐藏的 `<collection>_files` junction、自增整数主键、`sort` 字段和 `SET NULL` 删除策略，并支持 `allowedMimeTypes`。同一 collection 定义多个 Files 字段时，必须通过 `junction.collection` 为每个字段指定不同的 junction 名称。
 
 `relation.file()` 和 `relation.image()` 使用 Directus 专用单文件界面并生成 `special: ['file']`。`relation.file()` 可通过 `allowedMimeTypes` 限制视频、文档等类型；`relation.image()` 默认使用 Directus 12.7.0 支持的图片 MIME 类型集合，也允许显式覆盖。
@@ -116,7 +118,9 @@ export default resource('permissions', {
 })
 ```
 
-`systemRef()` 首版只支持 `policies.public`。`dsk resources apply` 必须在实例中唯一找到 Directus 内置 `$t:public_label` policy，否则在任何写入前失败。该引用只用于关联，DSK 不管理系统 policy 的生命周期。
+`systemRef()` 首版只支持在 `access.policy` 和 `permissions.policy` 引用 `policies.public`。实例中必须唯一存在 Directus 内置 `$t:public_label` policy。该引用只用于关联，DSK 不管理系统 policy 的生命周期。父级、角色和策略的 `ref()` 必须匹配对应资源类型。
+
+资源的 `delete` 只接受布尔值。删除需要明确写出 `delete: true` 并在同步时传入 `--confirm-destructive`。字符串 `'false'` 等无效输入会在写入前被拒绝。
 
 权限链的离线校验：
 
@@ -124,7 +128,9 @@ export default resource('permissions', {
 - `policies.app_access` 控制该 policy 的用户能否登录 Data Studio；需要 Studio 编辑的角色要设为 `true`。纯 API / 前台用户角色可以设为 `false`。`admin_access` 只给管理员，不要与普通编辑器混用。
 - access 必须声明 `policy`；`role` / `user` 可以为 null 或引用。`user` 非 null 的 access 属于环境本地，不应作为跨环境交付内容。
 - permissions 的 `action` 只能是 `read`、`create`、`update`、`delete` 或 `share`；`policy + collection + action` 自然键必须唯一。
-- `admin_access: true` 的 policy 会在 `resources apply` 计划中标记 `dangerous` 并给出审查原因，但不会自动阻断本地开发。
+- `policies.ip_access` 推荐使用 IP 或 CIDR 字符串数组，清空可用 `null`。旧的单字符串或逗号分隔字符串按数组比较、写入。IP 格式由 Directus 校验。
+- `permissions.fields` 推荐使用数组。旧的 `'*'` 与 `['*']` 等价，`'id, title'` 按 `['id', 'title']` 预检、写入和比较。字段限制和过滤规则仍需要相应许可。
+- `admin_access: true` 的 policy 在 `resources apply` 计划中标记为 `dangerous`。受管模式下，已有策略提权前需核对所有绑定，显式声明将继承管理员权限的子角色及其 `parent`。Policy 更新先于 Access 删除，需解除的绑定应在单独一轮完成。
 - Public permission 使用 `systemRef('policies.public')`，不要创建或硬编码 Public policy 的 UUID。
 
 ## 表格 Preset
@@ -150,7 +156,7 @@ Preset 的稳定键是 `collection + bookmark + role + user`：
 - 同一个 collection 需要多个 preset 时，必须使用不同的 `bookmark`；两个 `bookmark` 都为 `null` 的全局 preset 会被校验判定为重复。
 - `user` 非 null 的 preset 是个人 preset，属于环境本地配置；d6s 不会 pull 个人 preset，不要把它当作跨环境交付内容。
 - `role` 和 `user` 不能同时非 null；role preset 使用 `ref('roles.<key>')`，personal preset 的用户 ID 不进入跨环境声明。
-- 修改 `bookmark` / role / user 会被视为新的 preset；Studio 改名或改 bookmark 不会原地迁移，旧 preset 保留，需要显式删除。
+- 修改 `bookmark` / role / user 会改变 preset 身份。受管模式会阻断已登记对象的身份变化，旧项目可能创建新的 preset。
 
 ## Folder 资源
 
@@ -171,9 +177,11 @@ export default [
 ]
 ```
 
-`name` 必须是非空字符串；`parent` 可以是 `null`、已有 folder ID 字符串或 `ref('folders.<key>')`；`type` 只能是 `files` 或 `flows`。同名同父级但 type 不同的 folder 不会被误认领。删除仍需 `delete: true` 和 `--confirm-destructive`；删除文件库 folder 时 Directus 会把文件移动到根目录，DSK 不接管文件内容。
+`name` 必须是非空字符串。`parent` 可以是 `null`、已有 folder ID 字符串或 `ref('folders.<key>')`。`type` 只能是 `files` 或 `flows`。同名同父级但 type 不同的 folder 不会被误认领。
 
-**重命名或移动 folder 不是自动迁移**：`name + parent + type` 是稳定键，Studio 改名后 DSK 会创建新 folder 并保留旧 folder，不会原地 rename，也不会自动删除旧记录。需要改名时按显式迁移处理，检查文件和 flow 引用后手动清理旧 folder。
+删除需 `delete: true` 和 `--confirm-destructive`。两种目录都可能被文件或流程引用，CLI 会在写入前检查 `files.folder` 与 `flows.folder`。仍有引用或读取失败时阻断，请先在 Directus 中移走关联项。
+
+重命名或移动 folder 会改变稳定键。已登记的 folder 发生这类变化时，DSK 会阻断同步，未开启登记的项目可能创建副本。请先检查文件和 flow 引用，再显式迁移。
 
 ## Settings 系统配置
 
@@ -300,6 +308,6 @@ resource('translations', {
 })
 ```
 
-删除仍需 `--confirm-destructive`；目标不存在时为 `unchanged`。移除声明、改变翻译键或语言不会删除旧记录。`clear`、`clean`、`reset` 都不自动删除共享 Translation Strings，删除须走资源显式机制。旧 Manifest V1 可以没有 `resources.translations`；重新 build 后会生成该数组。
+删除仍需 `--confirm-destructive`。受管模式下只能删除已登记且身份一致的记录，已登记对象消失时会报告 `missing-managed`。移除声明、改变翻译键或语言不会删除旧记录。`clear`、`clean`、`reset` 都不自动删除共享 Translation Strings，删除须走资源显式机制。旧 Manifest V1 可以没有 `resources.translations`；重新 build 后会生成该数组。
 
 推荐先 `build`、`validate`，再审查并应用 Schema，随后同步 resources，最后开放 Studio 编辑；Schema 与资源分别验收。若项目需要提前准备翻译，可预先部署只含翻译的声明阶段；不要将依赖集合的 permissions 一并强制提前。第一版不检查 `$t:` 引用完整性，因为引用也可能来自内置词条或其他维护方。

@@ -50,7 +50,11 @@ Directus 官方 `schema snapshot` / `schema apply` 只处理 Schema（`collectio
 
 d6s 同时处理 Schema 和 Configuration，要求两端 Directus >= 12.2.0（本项目按 12.3+ 基线使用），版本（含 patch）与数据库 vendor 完全一致，并使用两端 admin token。它提供 `pull` / `diff` / `push`，默认 `merge` 只新增和更新，`mirror` 删除需要显式确认；Schema 先应用，Configuration 后在服务端事务中导入，两者不是同一个事务。它使用自己的 sync files 和 `id_map.json`，不读取 DSK 的 `manifest.json`。
 
-版本与资料：截至 2026-11-20，`@directus/cli` latest 为 12.5.1（2026-11-18 发布），没有 beta dist-tag，属于官方正式发布，但工具较新；固定 CLI 版本（建议 12.5.1），并确保两端服务器版本完全一致，先在 staging 验证。官方文档见 [Environment Sync 概览](https://directus.com/docs/guides/environment-sync)、[Reference](https://directus.com/docs/guides/environment-sync/reference) 和 [How It Works](https://directus.com/docs/guides/environment-sync/how-it-works)；npm 包见 [@directus/cli](https://www.npmjs.com/package/@directus/cli)。
+请固定已验证的 CLI 版本，见[兼容性](./compatibility.md)、[官方命令参考](https://directus.com/docs/guides/environment-sync/reference)和[同步机制](https://directus.com/docs/guides/environment-sync/how-it-works)。
+
+### 发布前只读检查
+
+从独立空目录采集目标，保存本次 `pull --json` 结果。用[离线比较 SDK](./offline-comparison.md) 核对本地声明和目标。即使 `merge` 返回 `changes: false`，仍可能有目标独有字段或受许可过滤的权限。仅当报告版本受支持、`complete === true` 且 `blocked === false` 时，这项检查才通过。需要变更时单独审查和执行，随后重新采集验证。
 
 ### 资源选择
 
@@ -107,7 +111,7 @@ d6s sync push --to production
 
 说明：
 
-- `d6s sync pull --from production` 只用于首次接入时查看生产现状，不应作为常规发布步骤；否则发布文件会被生产旧状态覆盖，dev 的新资源无法上线。
+- 首次接入或后续核对时，只在独立目录运行 `d6s sync pull --from production`。禁止把目标导出写到发布源目录。
 - 首次接入生产已有配置时，建议用独立的 project 目录或分支保存生产基线，人工对比并解决差异后，再把 source 切回 dev。`id_map.json` 要提交，保证重复 push 更新同一条目标记录而不是重复创建。
 - `d6s pull` 默认会带上比 DSK 资源更广的配置。正式项目应在 `directus.config.json` 的 project 里固定 `resources` / `excludeResources`，或在命令中显式传 `--roles` / `--no-flows` 等；不要依赖默认全量。Schema 用 `--collections` / `--exclude-collections` 单独控制；选择粒度是资源类型，不是单条记录，`roles` / `policies` 会带入依赖的 access / permissions。
 - `settings` 会同步整条 settings 记录（除 License / AI 凭证 / 品牌图片 / 默认存储目录等被剥离字段），包括 DSK 未声明的 `project_descriptor`、`module_bar`、`custom_css`。如果 dev 里有环境本地或客户专用设置，发布前必须逐项 review，或把 settings 移出 project scope。
@@ -118,7 +122,7 @@ d6s sync push --to production
 
 ### 职责边界
 
-- DSK：`dsk/` 源码 → 本地 dev 实例；负责 Schema、资源声明的作者层和本地幂等应用。
+- DSK 负责 `dsk/` 声明、本地 dev 实例的幂等应用和独立快照的离线检查。
 - d6s：从 dev 生成 sync files → 应用到测试 / 预发布 / 生产；负责跨环境 ID 映射、diff、merge/mirror 和发布审查。
 - `manifest.json` 是 DSK 自身的执行输入；d6s 不消费它，不要把它描述成 d6s 的契约。
 - 业务内容、seed、文件和用户账号不属于 Schema/Configuration 同步范围；业务内容各环境自管，需要跨环境一致的初始 / 参考数据从 dev 起始，由独立流程交付。
@@ -175,7 +179,7 @@ pnpm dsk apply --dry-run
 4. 确认目标与范围后执行 `pnpm dsk apply`，再次 `pnpm dsk plan`，结果应无可执行差异。
 5. 在 Data Studio 验证关系选择、文件上传、排序、审计字段和实际编辑体验。API 执行成功不能代替界面验收。
 
-所有 Schema 文件组成同一个全局 Manifest，不能按文件局部 apply/clear。修改源码后必须重新 build；执行层会拒绝过期 Manifest。
+所有 Schema 文件组成同一个全局 Manifest，不能按文件局部 apply/clear。修改源码或共享依赖后重新 build。执行层会拒绝入口文件摘要不符的 Manifest，发布前另用 `pnpm dsk build --check` 核对[完整生成结果](./manifest.md#新鲜度检查)。
 
 ## 基础数据与系统资源
 
@@ -192,9 +196,11 @@ pnpm dsk apply --dry-run
 - Public permission 使用 `systemRef('policies.public')` 关联内置 policy，不创建副本、不硬编码 UUID。
 - Seed 使用自然键 upsert 和稳定业务键引用；重复执行应收敛为 unchanged，不保存凭证或真实隐私数据。
 
-## Studio 修改与 DSK 的识别边界（v3.0）
+## Studio 修改与 DSK 的识别边界
 
-下表是 v3.0 的**当前行为**：`plan` 只比较 Schema，`resources apply --dry-run` 比较 resources。v3.x 的受管资源状态尚未实现；在那之前，资源改名仍然等于“新资源”。
+新工作区默认启用[本地受管登记](./cli-reference.md#本地受管登记)。使用 `pnpm dsk status` 检查 Schema 和资源。已登记资源改名、移动、消失或同名替换时，DSK 阻断资源同步并提示核对。保留 DSL `key` 便于识别历史登记。
+
+下表说明**未启用登记的旧项目**如何按业务键匹配。`plan` 只比较 Schema，`resources apply --dry-run` 比较 resources。
 
 | Studio 操作 | 当前识别结果 | DSK 后续动作 |
 | --- | --- | --- |
@@ -218,8 +224,6 @@ pnpm dsk apply --dry-run
 - `reset` 会删除自定义 Schema、非保留用户、业务 roles / policies / access / permissions、presets、上传文件和文件夹；Studio 新建的这些资源会在 reset 中被清理。
 - `reset` 保留 `directus_settings`、管理员及授权链、Public policy、License 和 Translation Strings；Studio 新建的 translation 不会被 reset 删除。
 - Studio 新建的 role / policy / access 会在实例中**立即生效**，DSK 的普通 apply 不会自动撤销；如果它不应该存在，需要手动删除或执行受控的 `reset`。
-
-v3.x 计划增加本地 `key -> ID` 受管状态，届时可以提示“受管资源在 Studio 被改名/删除，请回 `dsk/` 处理”，而不是创建副本。设计见 [架构](./architecture.md) 的“受管资源状态”一节。
 
 ## 重建、失败与审查
 

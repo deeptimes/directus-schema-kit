@@ -76,6 +76,20 @@ test('已有 UUID 主键的必填元数据可安全修正', () => {
   assert.deepEqual(operation?.changes, [{ path: 'meta.required', current: true, target: false }])
 })
 
+test('双方都是主键时忽略 PostgreSQL 与 SQLite 的 is_unique 表示差异，保留普通唯一约束和主键变化', () => {
+  const target = manifest()
+  const id = target.fields.find((item) => item.collection === 'authors' && item.field === 'id')!
+  const name = target.fields.find((item) => item.collection === 'authors' && item.field === 'name')!
+  id.schema = { is_primary_key: true, is_unique: false }
+  name.schema = { is_primary_key: false, is_unique: false }
+  const state = { ...emptyState, fields: [id, name].map((item) => ({ ...item, schema: { ...item.schema, is_unique: true } })) }
+  const operation = (key: string) => createPlan(target, state, 'http://localhost', 'pg').operations.find((item) => item.resource === key)!
+  assert.equal(operation('authors.id').action, 'unchanged')
+  assert.equal(operation('authors.name').action, 'dangerous')
+  state.fields[0]!.schema.is_primary_key = false
+  assert.equal(operation('authors.id').action, 'dangerous')
+})
+
 test('白名单外的声明差异分类为 conflict', () => {
   const target = manifest()
   const article = target.collections.find((item) => item.collection === 'articles')

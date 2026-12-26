@@ -1,7 +1,22 @@
 import { DskError } from './errors.js'
-import type { CollectionDefinition, DirectusState, FieldDefinition, RelationDefinition } from './types.js'
+import { credentialText } from './redaction.js'
+import type { CollectionDefinition, DirectusState, FieldDefinition, RelationDefinition, ResourceRecord } from './types.js'
 
 interface DirectusResponse<T> { data: T; meta?: { filter_count?: number } }
+
+export const systemEndpoints: Record<string, string> = {
+  directus_users: 'users', directus_roles: 'roles', directus_policies: 'policies', directus_access: 'access',
+  directus_permissions: 'permissions', directus_presets: 'presets', directus_files: 'files', directus_folders: 'folders',
+  directus_deployments: 'deployments', directus_shares: 'shares', directus_flows: 'flows', directus_operations: 'operations', directus_dashboards: 'dashboards',
+  directus_panels: 'panels', directus_notifications: 'notifications', directus_activity: 'activity',
+  directus_revisions: 'revisions', directus_versions: 'versions', directus_comments: 'comments',
+}
+
+export class IncompletePermissionsError extends DskError {
+  constructor(readonly expected: number | undefined, readonly received: number) {
+    super('权限记录未完整返回，请检查 Directus 许可或 API 查询限制', 'CONNECTION_ERROR')
+  }
+}
 
 export class DirectusReader {
   constructor(
@@ -15,9 +30,18 @@ export class DirectusReader {
     const [collections, fields, relations] = await Promise.all([
       this.get<DirectusState['collections']>('/collections'),
       this.get<DirectusState['fields']>('/fields'),
-      this.get<DirectusState['relations']>('/relations'),
+      this.readRelations(),
     ])
     return { collections, fields, relations }
+  }
+
+  async readRelations(): Promise<DirectusState['relations']> {
+    const rows = await this.get<DirectusState['relations']>('/relations')
+    const named = (value: unknown) => typeof value === 'string' && value.length > 0
+    if (rows.some(row => !named(row?.collection) || !named(row.field) || (row.related_collection !== null && !named(row.related_collection)))) {
+      throw new DskError('Directus 返回的关系缺少集合或字段信息', 'CONNECTION_ERROR')
+    }
+    return rows
   }
 
   async listItems(collection: string, options: { fields?: string[]; limit?: number; offset?: number; filter?: Record<string, unknown> } = {}): Promise<Array<Record<string, unknown>>> {
@@ -35,6 +59,7 @@ export class DirectusReader {
   async listSystemResource(endpoint: string): Promise<Array<Record<string, unknown>>> {
     if (endpoint === 'settings') return [await this.readObject('settings')]
     if (endpoint === 'translations') return this.listAll(endpoint)
+    if (endpoint === 'permissions') return this.listStoredPermissions()
     return this.get<Array<Record<string, unknown>>>(`/${endpoint}?limit=-1`)
   }
 
@@ -42,6 +67,23 @@ export class DirectusReader {
     const data = await this.getData<unknown>(`/${endpoint}?${new URLSearchParams({ fields })}`)
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new DskError(`Directus ${endpoint} 返回了无效对象`, 'CONNECTION_ERROR')
     return data as Record<string, unknown>
+  }
+
+  async hasReference(endpoint: string, field: string, id: string | number): Promise<boolean> {
+    // 只查外键，业务 singleton 可能返回对象而非列表，按实际过滤总数核实。
+    const query = new URLSearchParams({ [`filter[${field}][_eq]`]: String(id), fields: field, limit: '1' })
+    const business = endpoint.startsWith('items/')
+    if (business) query.set('meta', 'filter_count')
+    const result = await this.getPayload<ResourceRecord | ResourceRecord[]>(`/${endpoint}?${query}`).catch(() => null)
+    const rows = result?.data
+    if (business && rows && typeof rows === 'object') {
+      const count = result?.meta?.filter_count
+      if (count === 0 && (Array.isArray(rows) ? !rows.length : rows[field] !== id)) return false
+      if (typeof count === 'number' && Number.isSafeInteger(count) && count > 0) return true
+    } else if (Array.isArray(rows) && rows.every(row => row?.[field] === id)) {
+      return rows.length > 0
+    }
+    throw new DskError(`无法核对 ${endpoint}.${field} 的引用`, 'CONNECTION_ERROR')
   }
 
   async listAll(endpoint: string, primaryKey = 'id', fields = '*'): Promise<Array<Record<string, unknown>>> {
@@ -77,7 +119,7 @@ export class DirectusReader {
     const payload = await this.getPayload<Array<Record<string, unknown>>>(`/permissions?${params}`)
     const rows = Array.isArray(payload.data) ? payload.data.filter((row) => !(row.system === true && row.id === undefined)) : null
     if (!rows || payload.meta?.filter_count !== rows.length || rows.some((row) => !Number.isInteger(row.id)) || new Set(rows.map((row) => row.id)).size !== rows.length) {
-      throw new DskError('权限记录未完整返回，无法安全清理；请检查 Directus 许可或 API 查询限制', 'CONNECTION_ERROR')
+      throw new IncompletePermissionsError(payload.meta?.filter_count, rows?.length ?? 0)
     }
     return rows
   }
@@ -114,13 +156,13 @@ export class DirectusReader {
         signal: AbortSignal.timeout(this.timeoutMs),
       })
     } catch (error) {
-      throw new DskError(`读取 Directus ${pathname} 失败`, 'CONNECTION_ERROR', [error instanceof Error ? error.message : String(error)])
+      throw new DskError(`读取 Directus ${pathname} 失败`, 'CONNECTION_ERROR', [redact(error instanceof Error ? error.message : String(error), this.token)])
     }
     if (!response.ok) {
       const message = await safeResponseMessage(response)
-      throw new DskError(`读取 Directus ${pathname} 失败: HTTP ${response.status}`, 'CONNECTION_ERROR', message ? [message] : [])
+      throw new DskError(`读取 Directus ${pathname} 失败: HTTP ${response.status}`, 'CONNECTION_ERROR', message ? [redact(message, this.token)] : [])
     }
-    const payload = await response.json() as DirectusResponse<T>
+    const payload = await response.json().catch(() => null) as DirectusResponse<T> | null
     if (!payload || payload.data === undefined || payload.data === null) throw new DskError(`Directus ${pathname} 返回了无效数据`, 'CONNECTION_ERROR')
     return payload
   }
@@ -202,8 +244,9 @@ export class DirectusWriter {
   private async request<T = void>(pathname: string, method: 'POST' | 'PATCH' | 'DELETE', body?: unknown): Promise<T> {
     let lastError: unknown
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      let response: Response | undefined
       try {
-        const response = await this.fetcher(`${this.url}${pathname}`, {
+        response = await this.fetcher(`${this.url}${pathname}`, {
           method,
           headers: { 'Content-Type': 'application/json', ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -216,10 +259,15 @@ export class DirectusWriter {
         }
         const message = await safeResponseMessage(response)
         const error = new Error(`${method} ${pathname}: HTTP ${response.status}${message ? ` - ${redact(message, this.token)}` : ''}`)
-        if (method === 'DELETE' || !isRetryableStatus(response.status) || attempt === this.maxAttempts) throw error
+        if (method !== 'PATCH' || !isRetryableStatus(response.status) || attempt === this.maxAttempts) throw error
         await this.sleeper(retryDelay(response, attempt))
       } catch (error) {
         lastError = error
+        // POST 可能已经提交，响应丢失或网关报错时不能自动再创建一份。
+        if (method === 'POST' && (!response || response.ok || response.status >= 500)) {
+          throw new DskError(`创建结果不确定: POST ${pathname}，请重新读取实例并核对计划后再执行`, 'CONNECTION_ERROR',
+            response ? ['HTTP ' + response.status] : [])
+        }
         if (!isRetryableNetworkError(error) || attempt === this.maxAttempts) {
           throw new DskError(`写入 Directus 失败: ${method} ${pathname}`, 'CONNECTION_ERROR', [redact(error instanceof Error ? error.message : String(error), this.token)])
         }
@@ -260,7 +308,8 @@ function retryDelay(response: Response, attempt: number): number {
 }
 
 function redact(value: string, token?: string): string {
-  return token ? value.split(token).join('[REDACTED]') : value
+  const message = token ? value.split(token).join('[REDACTED]') : value
+  return credentialText(message) ? '[REDACTED]' : message
 }
 
 function sleep(milliseconds: number): Promise<void> {

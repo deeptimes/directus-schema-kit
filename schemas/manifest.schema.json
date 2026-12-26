@@ -31,17 +31,20 @@
       "required": ["folders", "roles", "policies", "access", "permissions", "presets"],
       "properties": {
         "settings": { "type": "array", "items": { "$ref": "#/$defs/settingsResource" } },
-        "folders": { "type": "array" },
-        "roles": { "type": "array" },
-        "policies": { "type": "array" },
-        "access": { "type": "array" },
-        "permissions": { "type": "array" },
-        "presets": { "type": "array" },
+        "folders": { "$ref": "#/$defs/resourceList" },
+        "roles": { "$ref": "#/$defs/resourceList" },
+        "policies": { "$ref": "#/$defs/resourceList" },
+        "access": { "$ref": "#/$defs/resourceList" },
+        "permissions": { "$ref": "#/$defs/resourceList" },
+        "presets": { "$ref": "#/$defs/resourceList" },
         "translations": { "type": "array", "items": { "$ref": "#/$defs/translationResource" } }
       }
     }
   },
   "$defs": {
+    "resourceList": {
+      "type": "array", "items": { "type": "object", "properties": { "delete": { "type": "boolean" } } }
+    },
     "envReference": {
       "type": "object", "additionalProperties": false, "required": ["$env"],
       "properties": { "$env": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" } }

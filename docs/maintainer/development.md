@@ -9,7 +9,9 @@
 | `src/dsl/` | 固定 TypeScript DSL，展开关系 blueprint |
 | `src/manifest.ts` | 通过 jiti 执行可信 DSL，确定性构建、排序、记录源码摘要 |
 | `src/validate.ts`、`schemas/` | 离线校验结构、重复定义、关系完整性和源码新鲜度 |
-| `src/plan.ts` | 纯函数比较 Manifest 与实例状态，只比较明确声明的属性 |
+| `src/plan.ts` | Plan 与离线比较共享声明属性的归一化和风险判定，status 与离线比较共享额外 Schema 对象枚举 |
+| `src/resource-match.ts`、`managed-resources.ts` | 共用资源身份、引用和授权复核。本地登记只服务开发实例，离线比较独立解析两端 ID |
+| `src/d6s.ts`、`compare.ts` | 前者按官方清单和本轮 pull 报告读取文件，后者纯函数检查覆盖、双向差异和风险 |
 | `src/directus.ts` | Reader 只读 GET；Writer 提供明确写方法，处理脱敏与有限重试 |
 | `src/apply.ts` | 全量预检、依赖排序、最小 PATCH、串行执行和失败停止 |
 | `src/seed.ts`、`resources.ts`、`clear.ts`、`cleanup.ts`、`cleanup-reader.ts` | 基础数据、系统资源和独立清理路径 |
@@ -17,7 +19,9 @@
 
 Apply 的创建顺序为 group → collection（主键随集合 POST）→ 非 alias 字段 → relation → alias 字段。group 按父子依赖排序，主键不会重复 POST。更新请求只发送 Plan 中变化的白名单属性；关系仅允许安全更新 `meta.sort_field`。
 
-Reader 并发读取 collections / fields / relations。Writer 对 429、502、503、504、超时及网络错误采用有限重试，默认最多请求三次；确定性 4xx 和 DELETE 的 HTTP 失败响应不重试，网络异常仍走有限重试。
+Reader 并发读取 collections / fields / relations。受管资源仅在命中待删记录时按外键过滤查询，每次最多读取一行。业务集合同时核对 `filter_count`，兼容 singleton。系统扩展和清理流程共用端点映射。
+
+Writer 对 POST 仅发送一次。响应丢失、成功响应解析失败或 HTTP 5xx 时提示核对实例，禁止盲目重放创建操作。PATCH 对 429、502、503、504 及网络异常有限重试，DELETE 只重试网络异常，默认最多三次。CLI 将 `CONNECTION_ERROR` 映射为退出码 4。
 
 Seed 按文件名、批次和 item 确定性执行，自然键索引分页加载；引用优先命中本次缓存，再查询实例，无法解析即停止。系统资源在同步前检查 v12 自定义权限规则许可，再通过业务字段匹配、拓扑排序解析引用。Clear 先处理关系字段（包括其他自定义集合指向目标集合的关系字段），再按子到父顺序删除集合，最后删除 group；单项失败会记录并继续清理，其结果通过 failures 汇总。
 
@@ -28,6 +32,7 @@ Seed 按文件名、批次和 item 确定性执行，自然键索引分页加载
 | 入口 | 稳定结果 |
 | --- | --- |
 | `createPlan(manifest, state, targetUrl, databaseClient?)` | `planVersion: 1`；manifestDigest、target、operations、summary |
+| `readD6sSnapshot()` → `compareSnapshot()` | [离线比较](../user/offline-comparison.md)的 `reportVersion: 1`，含 complete、blocked、scope、summary、issues、diagnostics |
 | `executeApply({ manifest, plan, writer, dryRun })` | `applyVersion: 1`；success / blocked / failed；completed、failed、notExecuted、blocked、skippedUnchanged |
 | `runSeeds()` | `seedVersion: 1`；create / update / unchanged 计数和操作结果 |
 | `syncResources()` | `resourceSyncVersion: 1`；create / update / unchanged / delete / conflict 操作和完成项 |

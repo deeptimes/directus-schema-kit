@@ -53,7 +53,8 @@ export function defineSchema(definition: SchemaDefinition): SchemaDefinition {
 }
 
 export function resource(type: ResourceType, options: { key: string; data: ResourceDefinition['data']; delete?: boolean }): ResourceDefinition {
-  return { type, key: options.key, data: options.data, ...(options.delete ? { delete: true } : {}) }
+  if (options.delete !== undefined && typeof options.delete !== 'boolean') throw new Error(`${type}.${options.key}.delete 必须是布尔值`)
+  return { type, key: options.key, data: options.data, ...(options.delete === true ? { delete: true } : {}) }
 }
 
 export function settings(data: ResourceDefinition['data']): ResourceDefinition {

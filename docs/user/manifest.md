@@ -14,7 +14,13 @@
 
 `resources.translations` 和 `resources.settings` 为兼容已有 V1 输入而允许省略；新 build 始终输出数组。settings 是 Directus singleton，最多一条，只允许受控 scalar 字段。翻译按 `data.key + data.language` 校验唯一性，条件数组保留声明顺序。字段条件、settings 和翻译资源的属性约束与示例见 [Schema DSL](./schema-dsl.md)。
 
-Manifest 不包含函数、解析后的 secret 或生成时间戳。`plan/apply` 会重新计算源码摘要；缺失或过期时拒绝执行。配套 Schema 位于 `schemas/manifest.schema.json`。
+Manifest 不包含函数、解析后的 secret 或生成时间戳。配套 Schema 位于 `schemas/manifest.schema.json`。
+
+## 新鲜度检查
+
+`source.digest` 只包含 `paths.schemaSource` 和 `paths.resourceSource` 匹配的入口文件路径与内容。`readValidatedManifest()`、`validate`、`status`、`plan` 和 `apply` 会复查该摘要。入口之外的共享模块、翻译文件和依赖包没有纳入摘要。
+
+发布前在可信工作区运行 `dsk build --check`。它重新执行 DSL，逐字节比对完整生成结果，包括间接导入影响的属性和生成器版本，且不改写文件。结果变化时，先运行 `dsk build` 并审查差异。
 
 ## 扁平模型
 

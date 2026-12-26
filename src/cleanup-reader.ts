@@ -1,15 +1,8 @@
 import { primaryKey, type CleanupEndpoint, type CleanupMode, type CleanupSnapshot } from './cleanup.js'
-import type { DirectusReader } from './directus.js'
+import { systemEndpoints, type DirectusReader } from './directus.js'
 import { DskError } from './errors.js'
 
 const resourceEndpoints: CleanupEndpoint[] = ['users', 'roles', 'policies', 'access', 'permissions', 'presets', 'files', 'folders']
-const systemEndpoints: Record<string, string> = {
-  directus_users: 'users', directus_roles: 'roles', directus_policies: 'policies', directus_access: 'access',
-  directus_permissions: 'permissions', directus_presets: 'presets', directus_files: 'files', directus_folders: 'folders',
-  directus_deployments: 'deployments', directus_shares: 'shares', directus_flows: 'flows', directus_operations: 'operations', directus_dashboards: 'dashboards',
-  directus_panels: 'panels', directus_notifications: 'notifications', directus_activity: 'activity',
-  directus_revisions: 'revisions', directus_versions: 'versions', directus_comments: 'comments',
-}
 
 export async function readCleanupSnapshot(reader: DirectusReader, mode: CleanupMode = 'full'): Promise<CleanupSnapshot> {
   const [state, me] = await Promise.all([reader.readState(), reader.readObject('users/me', 'id')])

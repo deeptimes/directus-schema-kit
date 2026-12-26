@@ -12,7 +12,7 @@ DSK 不是单纯的 Schema 生成器，也不是部署工具。它先解决 Dire
 | 人机协作 | AI 可以改数据库，人只能点 Studio；双方不清楚对方做了什么 | 人和 AI 共用 `dsk/` 声明面；`plan` 显示实例与声明的差异；执行层只消费 Manifest |
 | 标准化 | 每个新项目用不同方式搭后端，约束不一致 | `init` 统一工作区；严格 DSL、离线校验、风险分级和安全规则作为底座 |
 | 快速重建 | 个人开发没时间反复修环境；需要清空后快速回到完成态 | `clean` / `reset` 清理本地实例；`resources apply` + `seed` 重建资源和基础数据 |
-| 跨环境 | 本地完成后要交付到测试 / 生产，但资源不能靠 snapshot 同步 | 跨环境交给官方 `d6s`；DSK 只保证本地，不碰生产 |
+| 跨环境 | 本地完成后要交付到测试 / 生产 | 官方 `d6s` 负责同步，DSK 可离线检查导出文件 |
 
 一句话：**DSK 把“本地开发实例里点出来的状态”变成可审查、可重复、可重建的声明式状态。**
 
@@ -47,7 +47,7 @@ DSK 是 **local-first 的声明式 provisioning 工具**。
 | 本地开发实例 | DSK 唯一连接和写入的 Directus 实例，通常是 localhost 或私网开发库 |
 | 资源 | 除 Schema 外的系统配置对象：settings、folders、roles、policies、access、permissions、presets、translations |
 | 稳定业务键 | DSK 在实例中认领资源时使用的字段，例如 role / policy 的 `name`、permission 的 `policy + collection + action` |
-| 漂移（drift） | 实例状态与声明不一致；由 `plan` 或 `d6s diff` 暴露，不自动回写源码 |
+| 漂移（drift） | 实例状态与声明不一致。开发库使用 `status`，独立导出使用离线 SDK，均不自动回写源码 |
 | 发布文件 | d6s 生成的 `schema/`、`data/` 和 `id_map.json`，提交到 git 后再 push 到目标环境 |
 | 环境本地 | 允许在不同环境有差异的配置，例如 settings、URL、客户展示名、用户数据 |
 
@@ -106,7 +106,7 @@ DSK 相关状态如下，且它们不能自动互相回写：
 - `dsk/` → Manifest → 本地实例，是单向执行链。
 - 直接改 Studio 造成的差异会在下一次 `plan` 中出现；DSK 不会自动把它写回 `dsk/`。
 - d6s `pull` 只把 dev 实例的配置写入发布文件，不会写入 `dsk/`。
-- 目标环境被人工修改后，d6s `diff` 会显示差异；这是 drift，不是自动合并。需要人工决定回写 `dsk/`，还是用发布状态覆盖目标。
+- `d6s diff` 预览本次同步操作。目标独有对象在 merge 中可能不可见。用独立导出核对后，由维护者决定是否调整声明或恢复目标。
 
 ### 人机协作约定
 
@@ -174,6 +174,7 @@ dsk reset（清理本地业务环境，保留管理员 / settings / License）
 ### 8.1 边界
 
 - DSK 只写本地实例，不连接 staging / production。
+- [离线比较 SDK](./offline-comparison.md) 读取独立采集的 d6s 文件和报告，与 Manifest V1 及补充声明双向核对。复用 Plan 的 Schema 比较、status 的额外对象枚举和资源身份规则。开发库登记、官方 `id_map.json`、发布器维护的验收基线分别管理。
 - 连接层已强制 `safety.environment=development` 和 host allowlist：默认 loopback、`10.0.0.0/8`、`192.168.0.0/16`、`.local`；`172.16.0.0/12` 与公网默认拒绝，其他私网地址需在 `safety.allowedHosts` 显式加入。私网生产实例仍可能被显式加入，因此“不写生产”仍是流程约束加配置审查，而不是靠地址猜测。
 - 不在目标主机上执行普通的 `dsk resources apply` 作为发布手段。那会让 DSK 进入生产写路径，也会绕过发布审查。
 - 跨环境发布由官方 d6s 负责；DSK 不替代 d6s，也不替代官方备份 / 恢复能力。
@@ -191,7 +192,7 @@ dsk/ 源码
   → production
 ```
 
-发布方向固定为 **dev → staging → production**。发布源已确认是**本地 dev 实例**，由发布执行人在本机运行 d6s；`d6s sync pull --from production` 只用于首次接入时查看生产现状，不应作为常规发布步骤，否则发布文件会被生产旧状态覆盖，dev 的新资源无法上线。未来多人协作时，需要指定固定的 release operator 或共享 dev，避免从不同人的本地状态 pull。
+发布方向固定为 **dev → staging → production**。发布文件只能从指定 dev 实例生成。首次接入和后续检查需要读取目标时，发布器应将目标 pull 到独立空目录，避免覆盖已审核的发布源和映射。多人协作时应指定固定的 release operator 或共享 dev。
 
 首次接入已有生产配置时：
 
@@ -211,7 +212,7 @@ dsk/ 源码
 - 资源选择不缩小 Schema；Schema 用 `--collections` / `--exclude-collections` 单独控制。只同步配置时用 `--no-schema`。
 - 默认不同步 users；users 不在范围内时，源端 user 维度的 access grant 会从同步范围中丢弃，目标端已有授权不会被 mirror 删除。
 - 不要用 `--allow-drift` 绕过版本 / vendor 不一致；应先对齐环境。
-- 版本与稳定性：截至 2026-11-20，`@directus/cli` latest 为 12.5.1（2026-11-18 发布），没有 beta dist-tag，属于官方正式发布，但工具仍然很新。固定 CLI 版本（建议 12.5.1），并确保两端服务器版本完全一致；先在 staging 验证。官方参考：<https://directus.com/docs/guides/environment-sync/reference>。
+- 固定已验证的 CLI 版本，见[兼容性](./compatibility.md)和[官方命令参考](https://directus.com/docs/guides/environment-sync/reference)。
 
 ### 8.4 内容与数据
 
@@ -258,22 +259,17 @@ d6s 使用 `id_map` 记录源 / 目标记录的对应关系；同一条逻辑记
 
 已确认采用**名称契约**：roles / policies 的 `name` 不在各环境自由改写；客户展示名由应用层映射。若未来客户必须使用不同名称，则把该资源标记为环境本地并从 d6s 排除，作为明确例外。
 
-同样的稳定键语义适用于 folders、presets 和 translations：folder 的 `name + parent + type`、preset 的 `bookmark + collection + role + user`、translation 的 `key + language` 都是身份。**在 Studio 改名会被 DSK 视为“旧资源消失 + 新资源创建”，不会原地 update，旧资源也不会自动删除。** 需要改名时应按显式迁移处理：修改声明、规划新资源、手动或显式删除旧资源，并检查引用；不要把 Studio 改名当作普通编辑。
+同样的稳定键语义适用于 folders、presets 和 translations：folder 的 `name + parent + type`、preset 的 `bookmark + collection + role + user`、translation 的 `key + language` 都是身份。资源改名和移动需要显式迁移并检查引用。
 
-### 受管资源状态（v3.2 设计）
+### 受管资源状态（v3.2）
 
-当前 DSK 没有资源所有权状态，只能按业务键匹配；因此无法区分“Studio 改名”和“新资源”。要实现“DSK 管理的内容被 Studio 改动时提示回 `dsk/` 处理”，需要一份本地受管资源状态：
+- CLI 在配置目录的 `.managed-state.json` 中按资源类型和 DSL `key` 保存 Directus ID、业务键及必要的授权复核摘要和字段名。角色还可保存已核实的显式 `parent` ID，区分主动解除继承与 Studio 换父级。登记绑定 `settings.project_id`，地址变化不影响匹配。登记不进 Git 或 Manifest，d6s 独立维护 `id_map.json`。
+- `status`、`resources adopt`、`resources apply` 和 `bootstrap` 共用资源匹配逻辑。按引用顺序解析业务键，交叉检查登记 ID。ID 对应的业务键变化报 `drift`，记录消失报 `missing-managed`，同名异 ID 报 `replaced`，多重匹配报 `ambiguous`。冲突在写入前阻断。已登记资源的普通属性差异按声明更新。
+- 未登记项按唯一业务键和声明属性匹配。对象键顺序不影响比较，数组顺序保留。个人资源、内置管理员和 Public 默认授权不参与普通认领。Settings 作为 singleton 只同步声明属性。未匹配实例项标记 `unmanaged`，已移除声明的登记标记 `orphaned`，两者均不触发自动删除。
+- 同一批资源只计算一次身份匹配和声明差异。授权复核依次核对 Policy、Access 和 Role，按写入顺序检查每次换父级、策略提权和新增绑定对下游角色的影响。删除按依赖逆序执行，待删绑定在实际删除前仍然生效。逐项保存成功变更影响的登记及复核摘要。环境变量引用所在的顶层属性整体脱敏。
+- Schema 仍走 `createPlan`。本地检查额外枚举未声明对象，不尝试推断 Schema 改名。SDK 的 `syncResources` 保持无本地登记的接口。
 
-- `dsk/.managed-state.json`（本地、gitignore，不进入 Manifest 或跨环境交付）记录 `projectId -> {dsk key -> Directus ID}`。
-- 首次 apply 创建或认领资源时写入 ID；后续 dry-run 优先按 ID 找回记录，而不是只按名称匹配。
-- ID 存在但业务键（name / bookmark / translation key）变化：标为 `drift` 并阻断该项，提示“在 `dsk/` 修改声明，或在 Studio 恢复原名”，不自动 rename、不创建副本。
-- ID 存在但记录被 Studio 删除：标为 `missing-managed`，提示重建或移除声明。
-- 未登记的资源：作为 `unmanaged` 信息列出，不自动删除；文件库中用户自建 folder 可能很多，默认只做提示。
-- 状态按 Directus `project_id` 而不是 URL 区分，dev 地址变化时仍能保持映射。
-- d6s 继续使用自己的 `id_map.json`；DSK 的本地状态不用于跨环境映射。
-- 首版只覆盖 resources；Schema 的 collection / field 重命名仍属于独立迁移，不自动改名。
-
-这项能力尚未实现；当前行为以本文前面的“改名 = 新资源”说明为准。
+接入、重建及人工复核见 [CLI 参考](./cli-reference.md#本地受管登记)。
 
 ### 平台默认层（v3.1 设计）
 
@@ -335,7 +331,7 @@ d6s 使用 `id_map` 记录源 / 目标记录的对应关系；同一条逻辑记
 | D10 | d6s 资源范围显式选择 | 已确认；用 CLI flags 或 project config，不依赖默认全量 |
 | D11 | 业务内容各环境自管，初始 / 参考数据从 dev 起始 | 已确认；d6s 不同步内容，Seed 只做本地 bootstrap |
 | D12 | 增加代码级生产保护 | 已实现；`safety.environment=development` + host allowlist，默认阻止 `172.16.0.0/12` 与公网，可通过 `allowedHosts` 显式扩展 |
-| D13 | 资源改名不自动迁移 | v3.0 按稳定键视为 create + 旧资源保留；改名按显式迁移处理，v3.2 再评估 `renameFrom` / 本地 ID 映射 |
+| D13 | 资源改名不自动迁移 | 受管模式发现 ID 与业务键冲突时阻断，改名按显式迁移处理 |
 
 ## 12. 开放问题
 
@@ -345,7 +341,7 @@ d6s 使用 `id_map` 记录源 / 目标记录的对应关系；同一条逻辑记
 - **用户维度授权**：user-scoped access / preset 是否明确禁止跨环境声明？如果需要，如何建立稳定用户键。
 - **settings 字段集合**：v3.0 已实现受控 scalar 白名单；License / AI / 存储 / 邮件 / 品牌图片等字段始终排除，后续是否扩展需单独评审。
 - **生产保护实现**：environment 标签和 host allowlist 的具体字段、默认值和迁移策略。
-- **版本范围**：v3.1 认证基线是 Directus 12.7.0 + SQLite；其他版本如果需要支持，必须单独验证，不能把代码接受当作已认证。
+- **版本范围**以[兼容性](./compatibility.md)中的验证矩阵为准，其他版本和数据库需单独验证。
 
 ## 13. 与现有文档的关系
 

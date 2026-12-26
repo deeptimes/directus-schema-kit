@@ -30,10 +30,20 @@
       "additionalProperties": false,
       "properties": { "requireChineseTranslations": { "type": "boolean" } }
     },
+    "managedResources": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": { "enabled": { "type": "boolean" } }
+    },
     "safety": {
       "type": "object",
       "additionalProperties": false,
-      "properties": { "clearEnabled": { "type": "boolean" } }
+      "properties": {
+        "clearEnabled": { "type": "boolean" },
+        "environment": { "enum": ["development"] },
+        "allowedHosts": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } }
+      }
     }
   }
 }

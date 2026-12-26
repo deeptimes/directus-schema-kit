@@ -74,6 +74,17 @@ test('完整计划包含所有自定义集合、数据和系统资源，区分�
   assert.equal(plan.operations.some((op) => ['admin', 'admin-role', 'admin-policy', 'admin-access', 'public', 'public-access'].includes(String(op.id))), false)
 })
 
+test('reset 按完整业务键区分同一集合的全局、角色和个人 Preset，保留原有清理范围', () => {
+  const { manifest, snapshot } = fixture()
+  manifest.resources.presets.push({ type: 'presets', key: 'global', data: { collection: 'articles' } })
+  const view = { collection: 'articles', bookmark: null, user: null, role: null }
+  snapshot.resources.presets = [{ ...view, id: 1 }, { ...view, id: 2, role: 'editor-role' }, { ...view, id: 3, user: 'writer' }]
+  const plan = createCleanupPlan({ mode: 'full', manifest, snapshot })
+  assert.deepEqual(plan.blockers, [])
+  assert.deepEqual(plan.operations.filter((op) => op.resource === 'presets').map((op) => [op.id, op.origin]),
+    [[1, 'declared'], [2, 'undeclared'], [3, 'undeclared']])
+})
+
 test('clean 只删除业务记录，保留 Schema、文件、用户和权限配置', () => {
   const { manifest, snapshot } = fixture()
   const plan = createCleanupPlan({ mode: 'data', manifest, snapshot })
@@ -107,11 +118,20 @@ test('settings 和管理员引用的文件在任何写入前阻断，不置空�
 test('保留角色引用的父角色和管理员直接 policy 一起保留', () => {
   const { manifest, snapshot } = fixture()
   snapshot.resources.roles[0]!.parent = 'parent-role'
-  snapshot.resources.roles.push({ id: 'parent-role', name: 'Parent' })
+  snapshot.resources.roles.push({ id: 'parent-role', name: 'Parent', parent: null })
   snapshot.resources.access[0]!.role = 'parent-role'
   const plan = createCleanupPlan({ mode: 'full', manifest, snapshot })
   assert.deepEqual(plan.blockers, [])
   assert.equal(plan.operations.some((op) => op.id === 'parent-role'), false)
+})
+
+test('管理员授权链的父角色不存在、重复、缺列或循环时阻断清理', () => {
+  for (const parent of [[], [{ id: 'p', parent: null }, { id: 'p', parent: null }], [{ id: 'p' }], [{ id: 'p', parent: 'admin-role' }]]) {
+    const { manifest, snapshot } = fixture()
+    snapshot.resources.roles[0]!.parent = 'p'
+    snapshot.resources.roles.push(...parent)
+    assert.match(createCleanupPlan({ mode: 'full', manifest, snapshot }).blockers.join(' '), /管理员角色/)
+  }
 })
 
 test('无法识别 Public policy、非管理员认证和未激活管理员均阻断', () => {

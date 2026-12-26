@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { Ajv2020 } from 'ajv/dist/2020.js'
 import { defaultConfig, loadConfig } from '../src/config.js'
 
 function project(config: unknown): string {
@@ -38,4 +39,19 @@ test('config 校验 allowedHosts 类型', () => {
     () => loadConfig(project({ ...defaultConfig, safety: { environment: 'development', allowedHosts: [1] } })),
     /配置文件校验失败/,
   )
+})
+
+test('运行时和公开配置 Schema 均支持受管资源开关，旧配置不隐式启用', () => {
+  const schema = JSON.parse(readFileSync(path.resolve('schemas/config.schema.json'), 'utf8'))
+  const validate = new Ajv2020().compile(schema)
+  const legacy = { schemaVersion: 1, paths: defaultConfig.paths }
+  const disabled = { ...defaultConfig, managedResources: { enabled: false } }
+  assert.equal(loadConfig(project(legacy)).config.managedResources, undefined)
+  assert.equal(loadConfig(project(disabled)).config.managedResources?.enabled, false)
+  for (const config of [legacy, defaultConfig, disabled]) assert.equal(validate(config), true, JSON.stringify(validate.errors))
+  for (const managedResources of [{}, { enabled: 'true' }, { enabled: true, unknown: true }]) {
+    const config = { ...defaultConfig, managedResources }
+    assert.equal(validate(config), false)
+    assert.throws(() => loadConfig(project(config)), /配置文件校验失败/)
+  }
 })

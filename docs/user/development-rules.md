@@ -55,7 +55,7 @@ DBML 是建模说明，不是 DSK 执行输入；建模要求需通过当前 DSL
 ## 系统资源与 Seed
 
 - 系统资源放在 `dsk/resources/`，除非现有项目已有明确组织方式；普通 Schema 不声明或修改 `directus_*` collection。Settings 是 singleton，最多一条，只允许受控 scalar 字段；不声明 License、AI、存储、邮件、品牌图片等敏感 / 环境本地字段。
-- 资源稳定键是身份：folder `name + parent + type`、preset `bookmark + collection + role + user`、role / policy `name`、translation `key + language`。在 Studio 改名会被视为新资源，旧资源保留，DSK 不自动 rename 或 delete；需要改名时按显式迁移处理。
+- 资源稳定键是身份：folder `name + parent + type`、preset `bookmark + collection + role + user`、role / policy `name`、translation `key + language`。已登记资源在 Studio 改名会阻断同步，未启用登记的旧项目可能创建副本。需要改名时按显式迁移处理。
 - 不硬编码 role、policy、user 等环境 UUID。自定义资源用稳定业务键引用，内置 Public policy 用 `systemRef('policies.public')`；不重复创建系统 policy。
 - Seed 只做本地基础数据初始化，使用版本化 JSON、自然键和稳定业务键引用，重复执行不产生重复数据。
 - 不声明 Flow、Operation、Dashboard、Panel，当前版本不支持。
@@ -69,7 +69,8 @@ DBML 是建模说明，不是 DSK 执行输入；建模要求需通过当前 DSL
 - clear 仅针对完整 Manifest 的自定义 Schema；交互先展示范围并以 `y/N` 确认，非交互真实删除必须 `--confirm`；永远保护 `directus_*`。
 - `clean` 清空实例全部自定义集合记录并保留结构与资源；`reset` 删除全部自定义 Schema、普通用户、业务授权资源、预设、上传文件和文件夹。两者展示代码声明项与未声明项，保护 settings、保留管理员记录及授权链、系统 Public policy；不写 License 配置、不调用 bootstrap、不删除数据库文件。settings／保留管理员或其他保留资源引用待删对象时，在任何写入前阻断，不置空引用绕过。
 - `clean`／`reset` 受 `safety.clearEnabled` 控制，支持 `--dry-run`、默认拒绝的交互确认和非交互 `--confirm`；执行前重读检查计划，执行后验证保留配置、管理员授权及剩余目标。
-- Apply、Seed、资源同步及 clean/reset 串行执行，首项失败即停止；Clear 则记录单项失败并继续，最后汇总结果。均不承诺事务回滚。网络重试有上限，确定性 4xx 和 DELETE 的 HTTP 失败响应不重试。
+- Apply、Seed、资源同步及 clean/reset 串行执行，首项失败即停止。Clear 记录单项失败并继续，最后汇总结果。均不承诺事务回滚。POST 不自动重试，结果不确定时先重读实例。PATCH 和 DELETE 的网络重试有上限。
+- 同一策略先完成已有 Permission 的更新或删除，再新增 Access。受管删除前先解除实际引用，包括业务集合和系统集合扩展中的自定义外键。
 - AI 修改完成后运行 build、validate，涉及实例差异再 plan；只有任务明确授权写入对应本地实例，并完成计划审查后，才执行真实 apply、resources apply、seed 或 clear。
 
 ## 给 AI 的提示词

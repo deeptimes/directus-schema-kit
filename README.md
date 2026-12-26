@@ -2,7 +2,7 @@
 
 Directus Schema Kit 是面向 Directus 本地开发项目的声明式 Schema Provisioning 工具。TypeScript DSL 负责人工编写，版本化 JSON Manifest 负责校验、规划和执行边界。
 
-v3.1 认证基线：Node.js 22+、Directus **12.7.0** + SQLite。其他 Directus 版本或数据库需单独验证；v12 自定义权限依赖相应 license 能力，完整 Studio 回归仍待验证，详见 [兼容性](./docs/user/compatibility.md)。`@directus/cli` **12.5.1** 仅用于跨环境发布，是独立包，不是 Directus 服务器版本。
+**DSK 3.2.0** 要求 Node.js 22+。已验证 Directus **12.8.0** + PostgreSQL 18.7 / SQLite、**12.7.0** + SQLite，以及官方 `@directus/cli` 12.5.1 / 12.5.2。详见[兼容性与升级说明](./docs/user/compatibility.md)。
 
 ## 当前实现
 
@@ -15,6 +15,8 @@ v3.1 认证基线：Node.js 22+、Directus **12.7.0** + SQLite。其他 Directus
 - `dsk apply`：全量预检后按依赖顺序执行安全 create/update，默认阻断 conflict/dangerous。
 - `dsk seed`：严格 JSON Seed，自然键 upsert、跨集合/同集合引用以及 plan/apply。
 - `dsk resources apply`：settings、folders、roles、policies、access、permissions、presets、translations 同步。
+- `dsk status` 只读检查本地 Schema、资源漂移和受管登记。
+- [离线比较 SDK](./docs/user/offline-comparison.md) 通过 `readD6sSnapshot()`、`compareSnapshot()` 检查官方导出的覆盖范围与双向差异。
 - `dsk clean`：清空全部自定义集合记录，保留结构和权限配置。
 - `dsk reset`：完整清理开发业务环境，包括旧集合、业务权限、普通用户和上传文件；保留管理员、settings、License 配置。
 - `dsk clear`：兼容旧版，仅清理代码声明的自定义 Schema。

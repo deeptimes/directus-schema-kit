@@ -3246,7 +3246,7 @@
   ],
   "generator": {
     "name": "@deeptimes/directus-schema-kit",
-    "version": "2.0.0"
+    "version": "3.2.0"
   },
   "manifestVersion": 1,
   "relations": [
@@ -4688,11 +4688,89 @@
         "source": "dsk/resources/roles.ts",
         "type": "roles"
       }
+    ],
+    "settings": [
+      {
+        "data": {
+          "custom_css": "#app, #main-content, body {.collection-note{opacity:100}}",
+          "default_language": "zh-CN",
+          "module_bar": [
+            {
+              "enabled": true,
+              "id": "content",
+              "type": "module"
+            },
+            {
+              "enabled": false,
+              "id": "visual",
+              "type": "module"
+            },
+            {
+              "enabled": true,
+              "id": "users",
+              "type": "module"
+            },
+            {
+              "enabled": true,
+              "id": "files",
+              "type": "module"
+            },
+            {
+              "enabled": false,
+              "id": "insights",
+              "type": "module"
+            },
+            {
+              "enabled": true,
+              "id": "flows",
+              "type": "module"
+            },
+            {
+              "enabled": false,
+              "id": "deployments",
+              "type": "module"
+            },
+            {
+              "enabled": true,
+              "id": "settings",
+              "locked": true,
+              "type": "module"
+            }
+          ],
+          "project_descriptor": "v3 settings fixture",
+          "project_name": "DSK V3 Playground"
+        },
+        "key": "settings",
+        "source": "dsk/resources/settings.ts",
+        "type": "settings"
+      }
+    ],
+    "translations": [
+      {
+        "data": {
+          "key": "hello",
+          "language": "zh-CN",
+          "value": "你好"
+        },
+        "key": "hello-zh",
+        "source": "dsk/resources/translations.ts",
+        "type": "translations"
+      },
+      {
+        "data": {
+          "key": "hello",
+          "language": "en-US",
+          "value": "hello"
+        },
+        "key": "hello-en",
+        "source": "dsk/resources/translations.ts",
+        "type": "translations"
+      }
     ]
   },
   "source": {
     "algorithm": "sha256",
-    "digest": "8fc5b6625a04f1826c1866f74a1d4bb5b6be9292722c22a052e0bfd8c526ca49",
+    "digest": "9bfbde6d037a436d12567f2eda442e20aafd0e7ac10e4e1ff2d8430c0891ed10",
     "files": [
       "dsk/resources/access.ts",
       "dsk/resources/folders.ts",
@@ -4700,6 +4778,8 @@
       "dsk/resources/policies.ts",
       "dsk/resources/presets.ts",
       "dsk/resources/roles.ts",
+      "dsk/resources/settings.ts",
+      "dsk/resources/translations.ts",
       "dsk/schemas/10-taxonomy.ts",
       "dsk/schemas/20-content.ts",
       "dsk/schemas/30-community.ts"

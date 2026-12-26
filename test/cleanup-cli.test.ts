@@ -12,7 +12,7 @@ test('clean/reset CLI 支持只读预览、JSON、确认与受保护管理员，
   const writes: string[] = []
   const rows: Record<string, Array<Record<string, unknown>>> = {
     '/users': [{ id: 'admin', email: 'admin@example.com', status: 'active', role: 'admin-role' }, { id: 'normal', email: 'user@example.com', status: 'active', role: 'editor-role' }],
-    '/roles': [{ id: 'admin-role', name: 'Administrator' }, { id: 'editor-role', name: 'Editor' }],
+    '/roles': [{ id: 'admin-role', name: 'Administrator', parent: null }, { id: 'editor-role', name: 'Editor', parent: null }],
     '/policies': [{ id: 'admin-policy', name: 'Administrator', admin_access: true }, { id: 'public', name: '$t:public_label' }, { id: 'editor-policy', name: 'Editor' }],
     '/access': [{ id: 'admin-access', role: 'admin-role', user: null, policy: 'admin-policy' }, { id: 'editor-access', role: 'editor-role', user: null, policy: 'editor-policy' }],
     '/permissions': [{ id: 1, policy: 'editor-policy', collection: 'old', action: 'read' }],

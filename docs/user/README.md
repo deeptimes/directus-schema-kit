@@ -10,8 +10,9 @@
 4. [Manifest 格式 V1](./manifest.md)：生成格式、源码摘要和关系展开约束。
 5. [兼容性](./compatibility.md)：认证环境、字段类型和关系支持范围。
 6. [配合 Directus 开发](./directus-development.md)：本地变更、系统资源、数据初始化和发布边界。
-7. [开发规则](./development-rules.md)：命名、AI 编写约束和安全边界。
-8. [更新记录](./changelog.md)：版本变更与待发布内容。
+7. [离线比较 d6s 快照](./offline-comparison.md) 介绍检查范围、补充声明和报告。
+8. [开发规则](./development-rules.md)：命名、AI 编写约束和安全边界。
+9. [更新记录](./changelog.md)：版本变更与待发布内容。
 
 ## 业务项目内的入口
 

@@ -283,6 +283,7 @@ export interface Manifest {
 
 export interface DskConfig {
   schemaVersion: 1
+  managedResources?: { enabled: boolean }
   paths: {
     schemaSource: string
     resourceSource: string
@@ -407,6 +408,8 @@ export interface ResourceSyncOperation {
   id?: string | number
   reason?: string
   changes?: PlanChange[]
+  /** 仅在本地受管模式中标记本次随同步认领的记录。 */
+  adopt?: boolean
 }
 
 export interface BootstrapResult {
@@ -478,4 +481,117 @@ export interface DoctorResult {
     manifest: string | null
   }
   checks: DoctorCheck[]
+}
+
+// 离线读取保留缺失与空集的区别。完整性由本轮采集范围及诊断共同决定。
+export type ResourceRecord = Record<string, unknown>
+export interface ReadD6sSnapshotOptions {
+  directory: string
+  pullReport?: unknown
+  metadata?: {
+    cliVersion?: string
+    projectId?: string
+    customPermissionRulesEnabled?: boolean
+  }
+}
+
+export interface SnapshotCoverage {
+  schema: 'all' | string[] | false
+  resources: ResourceType[]
+  excludeCollections?: string[]
+}
+
+export interface SnapshotMetadata {
+  directus?: string
+  vendor?: string
+  snapshotVersion?: number
+  cliVersion?: string
+  projectId?: string
+  source?: string
+  project?: string
+  customPermissionRulesEnabled?: boolean
+  coverage: SnapshotCoverage
+}
+
+export interface SnapshotDiagnostic {
+  code: string
+  resource: string
+  message: string
+  blocking: boolean
+}
+
+export interface DirectusSnapshot {
+  schema?: DirectusState & {
+    systemFields?: Array<{ collection: string; field: string; schema: { is_indexed: boolean } }>
+  }
+  resources: Partial<Record<ResourceType, ResourceRecord[]>>
+  metadata: SnapshotMetadata
+  diagnostics: SnapshotDiagnostic[]
+}
+
+export type ComparisonScope = { schema?: 'all' | string[] | false } & (
+  | { resources?: ResourceType[]; excludeResources?: never }
+  | { resources?: never; excludeResources: ResourceType[] }
+)
+
+export interface ResolvedComparisonScope {
+  schema: 'all' | string[] | false
+  resources: ResourceType[]
+  excludedResources: ResourceType[]
+}
+
+export interface ComparisonSupplements {
+  collections?: Array<Partial<Omit<CollectionDefinition, 'fields'>> & { collection: string }>
+  fields?: Array<Partial<Omit<FieldDefinition, 'relation'>> & { collection: string; field: string; source?: string }>
+  relations?: Array<Partial<RelationDefinition> & { collection: string; field: string }>
+  resources?: Partial<ResourceDefinitions>
+}
+
+export interface CompareSnapshotOptions {
+  manifest: Manifest
+  remote: DirectusSnapshot
+  scope?: ComparisonScope
+  expected?: { directus?: string; vendor?: string; projectId?: string }
+  supplements?: ComparisonSupplements
+  source?: { snapshot: DirectusSnapshot; idMap?: unknown }
+  diffReport?: unknown
+}
+
+export interface ComparisonSummary {
+  unchanged: number
+  changed: number
+  localOnly: number
+  remoteOnly: number
+  identityConflicts: number
+  ambiguous: number
+  unknown: number
+}
+
+export type ComparisonValue =
+  | { state: 'value'; value: unknown }
+  | { state: 'missing' | 'undeclared' | 'unknown' | 'redacted' }
+
+export interface ComparisonIssue {
+  resourceType: PlanResourceType | ResourceType
+  key: string
+  status: 'changed' | 'local-only' | 'remote-only' | 'identity-conflict' | 'ambiguous' | 'unknown'
+  path?: Array<string | number>
+  basis?: 'declared' | 'supplement' | 'source' | 'implicit'
+  local?: ComparisonValue
+  remote?: ComparisonValue
+  source?: string
+  risk: PlanRisk
+  blocking: boolean
+  reason?: string
+}
+
+export interface ComparisonReport {
+  reportVersion: 1
+  complete: boolean
+  blocked: boolean
+  manifestDigest: string
+  scope: ResolvedComparisonScope
+  summary: ComparisonSummary
+  issues: ComparisonIssue[]
+  diagnostics: SnapshotDiagnostic[]
 }

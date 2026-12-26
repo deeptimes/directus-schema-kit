@@ -93,6 +93,10 @@ export const fieldConditionsSchema = {
   },
 } as const
 
+const resourceListSchema = {
+  type: 'array', items: { type: 'object', properties: { delete: { type: 'boolean' } } },
+} as const
+
 // Manifest 的深层 Directus meta/data 保持开放，结构约束由语义校验补充。
 export const manifestJsonSchema = {
   type: 'object', additionalProperties: false,
@@ -119,13 +123,13 @@ export const manifestJsonSchema = {
       required: ['folders', 'roles', 'policies', 'access', 'permissions', 'presets'],
       properties: {
         settings: { type: 'array', items: settingsResourceSchema },
-        folders: { type: 'array', items: { type: 'object', required: [], additionalProperties: true } },
-        roles: { type: 'array', items: { type: 'object', required: [], additionalProperties: true } },
-        policies: { type: 'array', items: { type: 'object', required: [], additionalProperties: true } },
-        access: { type: 'array', items: { type: 'object', required: [], additionalProperties: true } },
-        permissions: { type: 'array', items: { type: 'object', required: [], additionalProperties: true } },
+        folders: resourceListSchema,
+        roles: resourceListSchema,
+        policies: resourceListSchema,
+        access: resourceListSchema,
+        permissions: resourceListSchema,
         translations: { type: 'array', items: translationResourceSchema },
-        presets: { type: 'array', items: { type: 'object', required: [], additionalProperties: true } },
+        presets: resourceListSchema,
       },
     },
   },

@@ -17,4 +17,4 @@ onlyBuiltDependencies:
   - vue-demi
 
 patchedDependencies:
-  '@directus/schema@14.0.2': ../docs/patches/@directus__schema@14.0.2.patch
+  '@directus/schema@14.0.3': ../docs/patches/@directus__schema@14.0.3.patch

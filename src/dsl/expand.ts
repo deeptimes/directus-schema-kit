@@ -242,7 +242,8 @@ function expandM2A(blueprint: Extract<RelationBlueprint, { type: 'm2a' }>): Expa
   }
   const alias = aliasField(blueprint.field, blueprint.fieldOptions, 'list-m2a', ['m2a'])
   const discriminator = field.string(collectionField, { required: true, hidden: true })
-  const item = field.string(itemField, { required: true, interface: 'select-dropdown-m2o', special: ['m2o'] })
+  // 多态目标由 list-m2a 维护。单独渲染普通 M2O 控件时没有固定目标集合。
+  const item = field.string(itemField, { required: true, hidden: true, interface: 'select-dropdown-m2o', special: ['m2o'] })
   const polymorphic: RelationDefinition = {
     collection: junctionCollection, field: itemField, related_collection: null, schema: null,
     meta: {

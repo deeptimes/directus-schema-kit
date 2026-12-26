@@ -138,6 +138,7 @@ test('M2A blueprint 使用 nullable related_collection 和 allowed collections',
   const expanded = expandRelationBlueprint(relation.m2a({ collection: 'pages', field: 'blocks', allowedCollections: ['text_blocks', 'image_blocks'] }))
   assert.equal(expanded.collections[0]?.meta.hidden, true)
   assert.equal(expanded.collections[0]?.meta.group, 'pages')
+  assert.equal(expanded.fields.find(item => item.field === 'item')?.meta.hidden, true)
   const polymorphic = expanded.relations.find((item) => item.field === 'item')
   assert.equal(polymorphic?.related_collection, null)
   assert.equal(polymorphic?.meta?.one_collection_field, 'collection')

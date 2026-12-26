@@ -16,6 +16,19 @@ test('DirectusReader 并发读取三个端点且只使用 GET', async () => {
   assert.equal(requests.every((item) => item.authorization === 'Bearer secret'), true)
 })
 
+test('核对业务引用时兼容 singleton，截断、缺少计数或非匹配行不能放行删除', async () => {
+  const check = (data: unknown, filter_count?: number) =>
+    new DirectusReader('http://localhost', undefined, 1000, async () => Response.json({ data, meta: { filter_count } }))
+      .hasReference('items/articles', 'role', 'editor')
+  assert.equal(await check({ role: 'editor' }, 1), true)
+  assert.equal(await check({}, 0), false)
+  assert.equal(await check([], 0), false)
+  assert.equal(await check([], 1), true)
+  await assert.rejects(check({}), /无法核对/)
+  await assert.rejects(check([]), /无法核对/)
+  await assert.rejects(check([{ role: 'other' }], 0), /无法核对/)
+})
+
 test('DirectusWriter 对可恢复错误有限重试', async () => {
   let attempts = 0
   const delays: number[] = []
@@ -29,6 +42,18 @@ test('DirectusWriter 对可恢复错误有限重试', async () => {
   await writer.updateCollection('articles', { icon: 'article' })
   assert.equal(attempts, 3)
   assert.deepEqual(delays, [250, 500])
+})
+
+test('创建资源时 HTTP 503 或成功响应被截断，均不能证明未写入，避免重放 POST', async () => {
+  for (const status of [503, 200]) {
+    let attempts = 0
+    const writer = new DirectusWriter('http://localhost', undefined, 1000, 3, async () => {
+      attempts++
+      return new Response('{"data":', { status })
+    }, async () => {})
+    await assert.rejects(writer.createSystemResource('folders', {}), /创建结果不确定/)
+    assert.equal(attempts, 1)
+  }
 })
 
 test('DirectusWriter 不重试确定性 4xx', async () => {

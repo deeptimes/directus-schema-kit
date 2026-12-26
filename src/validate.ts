@@ -3,7 +3,8 @@ import path from 'node:path'
 import { Ajv } from 'ajv'
 import { glob } from 'tinyglobby'
 import { validateConditions } from './conditions.js'
-import { validateFolders, validatePermissionChain, validatePresets, validateSettings, validateTranslations } from './resource-validation.js'
+import { orderedDefinitions } from './resource-match.js'
+import { validateFolders, validatePermissionChain, validatePresets, validateResourceReferences, validateSettings, validateTranslations } from './resource-validation.js'
 import { formatAjvErrors } from './config.js'
 import { DskError } from './errors.js'
 import { orderedCollections } from './collections.js'
@@ -11,10 +12,13 @@ import { calculateSourceDigest, sourceFiles } from './manifest.js'
 import { manifestJsonSchema, seedJsonSchema } from './schemas.js'
 import type { DskConfig, Manifest } from './types.js'
 
-export function validateManifest(manifest: Manifest, config: DskConfig): string[] {
+const validateManifestSchema = new Ajv({ allErrors: true, strict: false }).compile(manifestJsonSchema)
+
+export function validateManifest(
+  manifest: Manifest, config: Pick<DskConfig, 'env' | 'validation'>, supplementalRelations?: ReadonlySet<string>,
+): string[] {
   const errors: string[] = []
-  const ajv = new Ajv({ allErrors: true, strict: false })
-  const validate = ajv.compile(manifestJsonSchema)
+  const validate = validateManifestSchema
   if (!validate(manifest)) {
     errors.push(...formatAjvErrors(validate.errors).map((item) => `manifest${item}`))
     if (Array.isArray(manifest.resources?.folders)) errors.push(...validateFolders(manifest.resources.folders))
@@ -43,7 +47,13 @@ export function validateManifest(manifest: Manifest, config: DskConfig): string[
       errors.push(...validateConditions(field.meta.conditions, `${field.source}: ${field.collection}.${field.field}.meta.conditions`))
     }
   }
-  validateResourceReferences(manifest, config, errors)
+  errors.push(...validateResourceReferences(manifest.resources, config.env?.allowedVariables ?? []))
+  try {
+    orderedDefinitions(manifest.resources)
+  } catch (error) {
+    if (!(error instanceof DskError)) throw error
+    errors.push(error.message)
+  }
   try {
     orderedCollections(manifest.collections)
   } catch (error) {
@@ -57,7 +67,9 @@ export function validateManifest(manifest: Manifest, config: DskConfig): string[
     if (primaryKeys.length !== 1) errors.push(`集合 ${collection.collection} 必须且只能有一个主键，当前为 ${primaryKeys.length} 个`)
   }
   for (const relation of manifest.relations) {
-    if (!collections.has(relation.collection)) errors.push(`关系 ${relation.collection}.${relation.field} 的来源集合不存在`)
+    // 系统集合本身不在 d6s 定义中，只有离线检查显式补充的关系可使用它作为来源。
+    const extension = supplementalRelations?.has(`${relation.collection}.${relation.field}`) && relation.collection.startsWith('directus_')
+    if (!extension && !collections.has(relation.collection)) errors.push(`关系 ${relation.collection}.${relation.field} 的来源集合不存在`)
     const relationField = manifest.fields.find((item) => item.collection === relation.collection && item.field === relation.field)
     if (!relationField) errors.push(`关系 ${relation.collection}.${relation.field} 缺少来源字段`)
     if (relation.related_collection !== null && !collections.has(relation.related_collection) && !relation.related_collection.startsWith('directus_')) {
@@ -115,55 +127,13 @@ function hasField(manifest: Manifest, collection: string, field: string): boolea
   return manifest.fields.some((item) => item.collection === collection && item.field === field)
 }
 
-function validateResourceReferences(manifest: Manifest, config: DskConfig, errors: string[]): void {
-  const definitions = Object.values(manifest.resources).flat()
-  const keys = new Set(definitions.map((item) => `${item.type}.${item.key}`))
-  const dependencies = new Map<string, string[]>()
-  const allowedEnvironment = new Set(config.env?.allowedVariables ?? [])
-  for (const definition of definitions) {
-    const key = `${definition.type}.${definition.key}`
-    const references = collectMarkers(definition.data)
-    dependencies.set(key, references.refs)
-    for (const reference of references.refs) if (!keys.has(reference)) errors.push(`系统资源 ${key} 引用了不存在的资源 ${reference}`)
-    for (const reference of references.systems) if (reference !== 'policies.public') errors.push(`系统资源 ${key} 使用了不支持的系统引用 ${reference}`)
-    for (const name of references.env) if (!allowedEnvironment.has(name)) errors.push(`系统资源 ${key} 使用了未授权环境变量 ${name}`)
-  }
-  const visited = new Set<string>()
-  const visiting = new Set<string>()
-  const visit = (key: string): void => {
-    if (visited.has(key)) return
-    if (visiting.has(key)) {
-      errors.push(`系统资源存在循环引用: ${key}`)
-      return
-    }
-    visiting.add(key)
-    for (const dependency of dependencies.get(key) ?? []) if (keys.has(dependency)) visit(dependency)
-    visiting.delete(key)
-    visited.add(key)
-  }
-  for (const key of keys) visit(key)
-}
-
-function collectMarkers(value: unknown): { refs: string[]; env: string[]; systems: string[] } {
-  const result = { refs: [] as string[], env: [] as string[], systems: [] as string[] }
-  const visit = (item: unknown): void => {
-    if (Array.isArray(item)) return item.forEach(visit)
-    if (!item || typeof item !== 'object') return
-    const record = item as Record<string, unknown>
-    if (typeof record.$ref === 'string') result.refs.push(record.$ref)
-    else if (typeof record.$env === 'string') result.env.push(record.$env)
-    else if (typeof record.$system === 'string') result.systems.push(record.$system)
-    else Object.values(record).forEach(visit)
-  }
-  visit(value)
-  return result
-}
-
-export async function validateWorkspace(options: {
+interface WorkspaceOptions {
   config: DskConfig
   configDirectory: string
   projectRoot: string
-}): Promise<{ manifest: Manifest; seedFiles: number }> {
+}
+
+export async function readValidatedManifest(options: WorkspaceOptions): Promise<Manifest> {
   const manifestPath = path.resolve(options.configDirectory, options.config.paths.manifest)
   if (!existsSync(manifestPath)) throw new DskError(`Manifest 不存在: ${manifestPath}`, 'VALIDATION_ERROR', ['请先运行 dsk build'])
   let manifest: Manifest
@@ -184,6 +154,13 @@ export async function validateWorkspace(options: {
   const digest = calculateSourceDigest(files, options.projectRoot)
   if (manifest.source?.digest !== digest) errors.push('Manifest 已过期，DSL 源码与上次 build 不一致；请运行 dsk build')
 
+  if (errors.length > 0) throw new DskError('工作区校验失败', 'VALIDATION_ERROR', errors)
+  return manifest
+}
+
+export async function validateWorkspace(options: WorkspaceOptions): Promise<{ manifest: Manifest; seedFiles: number }> {
+  const manifest = await readValidatedManifest(options)
+  const errors: string[] = []
   const seedFiles = await glob(options.config.paths.seeds, { cwd: options.configDirectory, absolute: true, onlyFiles: true })
   const ajv = new Ajv({ allErrors: true, strict: false })
   const validateSeed = ajv.compile(seedJsonSchema)
