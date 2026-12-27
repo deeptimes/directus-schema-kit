@@ -83,3 +83,14 @@ test('resolveHostPolicy 返回命中的规则', () => {
 test('拒绝非 http/https 协议', () => {
   assert.throws(() => connection('ftp://127.0.0.1:8055'), /协议/)
 })
+
+test('连接按 .env 引号和行尾注释解析，禁止凭据、查询串和片段改变 API 地址', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-env-'))
+  const local = { ...config(), env: { file: '.env', allowedVariables: [] } }
+  writeFileSync(path.join(directory, '.env'), 'export PUBLIC_URL=http://localhost:8055/directus/ # dev\nADMIN_TOKEN="test#key" # comment\n')
+  assert.deepEqual(directusConnection(local, directory), { url: 'http://localhost:8055/directus', token: 'test#key' })
+  for (const url of ['http://user:test-key@localhost', 'http://localhost/?token=test-key', 'http://localhost/#test-key']) {
+    writeFileSync(path.join(directory, '.env'), 'PUBLIC_URL="' + url + '"\n')
+    assert.throws(() => directusConnection(local, directory), (error: Error) => /PUBLIC_URL/.test(error.message) && !error.message.includes('test-key'))
+  }
+})

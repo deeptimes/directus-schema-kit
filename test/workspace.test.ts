@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import test from 'node:test'
 import { buildCommand, initCommand, validateCommand } from '../src/commands.js'
 import { DskError } from '../src/errors.js'
@@ -9,7 +10,7 @@ import { compareSnapshot, type DirectusSnapshot, type Manifest } from '../src/in
 
 function project(): string {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsk-test-'))
-  writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ dependencies: { directus: '11.17.4' } }))
+  writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ dependencies: { directus: '12.8.0' } }))
   return directory
 }
 
@@ -115,8 +116,23 @@ test('拒绝不受支持的 Directus 主版本', async () => {
   await assert.rejects(() => initCommand({ cwd, packageVersion: '1.0.0' }, true), /不支持 Directus 13\.0\.0/)
 })
 
-test('接受 Directus 11.x 和 12.x 的精确版本及常用版本范围', async () => {
-  for (const version of ['11.17.4', '^11.17.4', '12.5.1', '~12.5.1']) {
+test('拒绝低于基线的项目，实际安装版本优先于声明且不写工作区', async () => {
+  const cwd = project()
+  const init = () => initCommand({ cwd, packageVersion: '3.2.1' }, false)
+  for (const directus of ['11.17.4', '12.7.9', '12.8.0-rc.1']) {
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ dependencies: { directus } }))
+    await assert.rejects(init, /不支持 Directus/)
+  }
+  writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ dependencies: { directus: '^12.8.0' } }))
+  const installed = path.join(cwd, 'node_modules/directus')
+  mkdirSync(installed, { recursive: true })
+  writeFileSync(path.join(installed, 'package.json'), JSON.stringify({ version: '12.7.0' }))
+  await assert.rejects(init, /不支持 Directus/)
+  assert.equal(existsSync(path.join(cwd, 'dsk')), false)
+})
+
+test('接受从 Directus 12.8.0 起的 12.x 稳定版及常用版本范围', async () => {
+  for (const version of ['12.8.0', '^12.8.0', '~12.8.1', '12.10.0']) {
     const cwd = mkdtempSync(path.join(os.tmpdir(), 'dsk-version-test-'))
     writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ dependencies: { directus: version } }))
     await assert.doesNotReject(() => initCommand({ cwd, packageVersion: '1.0.0' }, true), version)
@@ -269,4 +285,74 @@ test('translations 与 conditions 的 DSL 构建和 JSON 校验一致，旧 Mani
   manifest.fields[1].meta.conditions[0].hidden = 'false'
   assert.equal(validate(manifest), false)
   assert.ok(validateManifest(manifest, defaultConfig).some((message) => message.includes('conditions')))
+})
+
+test('无效 JSON 不从解析异常回显配置、Manifest 或 Seed 内容', async () => {
+  const cwd = project()
+  const context = { cwd, packageVersion: '3.2.0' }
+  await initCommand(context, false)
+  for (const relative of ['seeds/bad.json', 'generated/manifest.json', 'config.json']) {
+    const file = path.join(cwd, 'dsk', relative)
+    writeFileSync(file, 'fake-pin')
+    await assert.rejects(validateCommand(context), (error: unknown) => {
+      assert.ok(error instanceof DskError)
+      assert.doesNotMatch(JSON.stringify([error.message, error.details]), /fake-pin/)
+      return true
+    })
+  }
+})
+
+test('validate 与 seed 对缺失自然键的判定一致', async () => {
+  const cwd = project()
+  const context = { cwd, packageVersion: '3.2.0' }
+  await initCommand(context, false)
+  writeFileSync(path.join(cwd, 'dsk/seeds/input.json'), JSON.stringify({
+    schemaVersion: 1, collection: 'posts', upsertBy: ['slug'], items: [{ title: 'missing' }],
+  }))
+  await assert.rejects(validateCommand(context), (error: unknown) =>
+    error instanceof DskError && error.details.some(detail => detail.includes('缺少自然键 slug')))
+})
+
+test('build 保留 env 标记，拒绝把已知的 ADMIN_TOKEN 值写入 Manifest', async () => {
+  const cwd = project()
+  const context = { cwd, packageVersion: '3.2.0' }
+  const file = path.join(cwd, 'dsk/resources/settings.ts')
+  const manifest = path.join(cwd, 'dsk/generated/manifest.json')
+  await initCommand(context, false)
+  const previous = process.env.ADMIN_TOKEN
+  try {
+    process.env.ADMIN_TOKEN = 'local-synthetic-key'
+    writeFileSync(file, "export default [{ type: 'settings', key: 'settings', data: { project_name: { $env: 'ADMIN_TOKEN' } } }]")
+    await buildCommand(context, false)
+    const before = readFileSync(manifest, 'utf8')
+    assert.match(before, /"\$env": "ADMIN_TOKEN"/)
+    assert.doesNotMatch(before, /local-synthetic-key/)
+    writeFileSync(file, "import process from 'node:process'\nexport default [{ type: 'settings', key: 'settings', data: { project_name: process.env.ADMIN_TOKEN } }]")
+    await assert.rejects(buildCommand(context, false), /凭据/)
+    assert.equal(readFileSync(manifest, 'utf8'), before)
+    process.env.ADMIN_TOKEN = 'key'
+    await assert.rejects(buildCommand(context, false), /凭据/)
+    writeFileSync(file, "export default [{ type: 'settings', key: 'settings', data: { project_name: 'My project' } }]")
+    await buildCommand(context, false)
+  } finally {
+    if (previous === undefined) delete process.env.ADMIN_TOKEN
+    else process.env.ADMIN_TOKEN = previous
+  }
+})
+
+test('损坏的 Manifest 显式报告校验错误，避免按有效声明执行', async () => {
+  const cwd = project()
+  const context = { cwd, packageVersion: '3.2.0' }
+  await initCommand(context, false)
+  const file = path.join(cwd, 'dsk/generated/manifest.json')
+  const manifest = JSON.parse(readFileSync(file, 'utf8'))
+  for (const patch of [
+    { collections: [{ collection: 'articles', schema: {}, fields: [] }] },
+    { collections: [{ collection: 'articles', schema: null, meta: 'invalid' }] },
+    { collections: [{ collection: 'articles', schema: {}, meta: {} }], relations: [{ collection: 'articles', field: 'topic' }] },
+    { resources: { ...manifest.resources, roles: {} } },
+  ]) {
+    writeFileSync(file, JSON.stringify({ ...manifest, ...patch }))
+    await assert.rejects(validateCommand(context), (error: unknown) => error instanceof DskError && error.code === 'VALIDATION_ERROR')
+  }
 })

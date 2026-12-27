@@ -1,6 +1,6 @@
 # IT Blog 模板
 
-这是一套可复制到现有 `dsk/` 工作区的示例，目标版本为 Directus 11.17.4。
+这是一套可复制到现有 `dsk/` 工作区的示例。使用 Node.js 26+ 和 Directus `>=12.8.0 <13` 正式版，建议固定 Directus 12.8.0。验证范围见[兼容性](../../docs/user/compatibility.md)。
 
 ## 包含内容
 

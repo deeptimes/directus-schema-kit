@@ -199,6 +199,70 @@ test('旧项目同样阻止在撤销旧 Permission 前绑定 Access，其他策�
   assert.deepEqual(store.writes, ['create:access', 'delete:permissions.1'])
 })
 
+test('SDK 拒绝重复 DSL key 和解析引用后重复的权限身份，不反复覆盖字段范围', async () => {
+  const store = new MemoryResources()
+  const policy = resource('policies', { key: 'read', data: { name: 'Read' } })
+  const data = { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] }
+  const read = resource('permissions', { key: 'read', data })
+  store.data.set('policies', [{ id: 'p', ...policy.data }])
+  store.data.set('permissions', [{ id: 1, ...data }])
+  const sync = (second: ResourceDefinition) => syncResources({
+    definitions: definitions({ policies: [policy], permissions: [read, second] }), reader: store, writer: store,
+  })
+  await assert.rejects(sync({ ...read, data: { ...data, collection: 'reviews' } }), /重复/)
+  const limited = { ...read, key: 'limited', data: { ...data, policy: ref('policies.read'), fields: ['title'] } }
+  assert.equal((await sync(limited)).status, 'blocked')
+  assert.deepEqual(store.writes, [])
+})
+
+test('SDK 的角色 ID 不能来自继承属性或空白环境变量，避免写成匿名授权', async () => {
+  const store = new MemoryResources()
+  const sync = (name: string) => syncResources({
+    definitions: definitions({ access: [resource('access', { key: 'editor', data: { policy: 'p', role: { $env: name } } })] }),
+    environment: { EMPTY: '  ', ROLE: 'editor' }, reader: store, writer: store,
+  })
+  for (const name of ['constructor', '__proto__', 'EMPTY']) await assert.rejects(sync(name), /环境变量/)
+  assert.deepEqual(store.writes, [])
+  assert.equal((await sync('ROLE')).status, 'success')
+  assert.equal(store.data.get('access')![0]!.role, 'editor')
+})
+
+test('旧项目不能在撤销角色 Access 前扩权或在旧权限收紧前挂接子角色', async () => {
+  const store = new MemoryResources()
+  const grant = { role: 'parent', user: null, policy: 'p' }
+  const read = { policy: 'p', collection: 'articles', action: 'read', fields: ['title'] }
+  store.data.set('roles', [{ id: 'parent', name: 'Parent', parent: null }, { id: 'child', name: 'Child', parent: null }])
+  store.data.set('access', [{ id: 1, ...grant }])
+  const sync = (changes: Partial<Record<ResourceType, ResourceDefinition[]>>) => syncResources({
+    definitions: definitions({ ...changes, permissions: [resource('permissions', { key: 'read', data: read })] }),
+    reader: store, writer: store, confirmDestructive: true,
+  })
+  assert.equal((await sync({ access: [resource('access', { key: 'revoke', data: grant, delete: true })] })).status, 'blocked')
+  const roles = [resource('roles', { key: 'child', data: { name: 'Child', parent: 'parent' } })]
+  store.data.set('policies', [{ id: 'p', name: 'Read', admin_access: true }])
+  const policies = [resource('policies', { key: 'read', data: { name: 'Read', admin_access: false } })]
+  assert.equal((await syncResources({ definitions: definitions({ roles, policies }), reader: store, writer: store })).status, 'blocked')
+  store.data.set('permissions', [{ id: 1, ...read, fields: ['*'] }])
+  assert.equal((await sync({ roles })).status, 'blocked')
+  assert.deepEqual(store.writes, [])
+})
+
+test('写入失败的服务器回显与 SDK writer 异常不暴露环境变量或凭据', async () => {
+  const store = new MemoryResources()
+  store.data.set('settings', [{ id: 1, project_name: 'Old' }])
+  const remote = new DirectusWriter('http://localhost', undefined, 1000, 1, async () =>
+    Response.json({ errors: [{ message: 'Invalid value: synthetic-private-title' }] }, { status: 400 }))
+  store.updateSystemResource = async () => { throw new Error('api_key=synthetic-private-key') }
+  for (const writer of [remote, store]) {
+    const result = await syncResources({
+      definitions: definitions({ settings: [resource('settings', { key: 'settings', data: { project_name: writer === remote ? env('TITLE') : 'New' } })] }),
+      environment: { TITLE: 'synthetic-private-title' }, reader: store, writer,
+    })
+    assert.equal(result.status, 'failed')
+    assert.doesNotMatch(JSON.stringify(result), /synthetic-private/)
+  }
+})
+
 test('presets 自然键重复或 user + role 同时非 null 在写入前失败', async () => {
   const store = new MemoryResources()
   await assert.rejects(
@@ -568,10 +632,12 @@ test('关联字段拒绝指向错误类型的 ref 和 systemRef，即使目标�
     { type: 'folders', key: 'bad', data: { name: 'Child', parent: ref('roles.editor') } },
     { type: 'roles', key: 'bad', data: { name: 'Child', parent: ref('policies.read') } },
     { type: 'access', key: 'bad', data: { role: ref('policies.read'), policy: ref('policies.read') } },
+    { type: 'access', key: 'bad', data: { user: ref('roles.editor'), policy: ref('policies.read') } },
     { type: 'access', key: 'bad', data: { policy: ref('roles.editor') } },
     { type: 'access', key: 'bad', data: { policy: { $system: 'policies.other' } } },
     { type: 'permissions', key: 'bad', data: { policy: ref('roles.editor'), collection: 'articles', action: 'read' } },
     { type: 'presets', key: 'bad', data: { collection: 'articles', role: ref('policies.read') } },
+    { type: 'presets', key: 'bad', data: { collection: 'articles', user: ref('roles.editor') } },
     { type: 'presets', key: 'bad', data: { collection: 'articles', role: systemRef('policies.public') } },
   ]
   for (const row of rows) {
@@ -582,13 +648,15 @@ test('关联字段拒绝指向错误类型的 ref 和 systemRef，即使目标�
     target[row.type].push(row)
     await assert.rejects(syncResources({ definitions: target, reader: store, writer: store }), /bad.*引用/)
   }
-  for (const policy of [{ $system: false }, { $ref: 'policies.read', $system: 'policies.public' }]) {
+  for (const policy of ['', '  ', { $system: false }, { $ref: 'policies.read', $system: 'policies.public' }]) {
     const target = definitions({
       policies: [{ type: 'policies', key: 'read', data: { name: 'Read' } }],
       access: [{ type: 'access', key: 'bad', data: { policy } }],
     })
     await assert.rejects(syncResources({ definitions: target, reader: store, writer: store }), /权限链校验失败/)
   }
+  const invalidAction = resource('permissions', { key: 'bad', data: { policy: 'p', collection: 'articles', action: ['read'] } })
+  await assert.rejects(syncResources({ definitions: definitions({ permissions: [invalidAction] }), reader: store }), /权限链校验失败/)
 })
 
 test('关联资源删除按依赖逆序且不会重复执行', async () => {
@@ -772,5 +840,47 @@ test('translations 无效声明在读取及任何写入前拒绝', async () => {
   ] as ResourceDefinition[][]) {
     await assert.rejects(() => syncResources({ definitions: definitions({ translations }), reader: store, writer: store }), /Translation Strings 校验失败/)
   }
+  assert.deepEqual(store.writes, [])
+})
+
+test('SDK 传入字符串 false 不能授权删除系统资源', async () => {
+  const store = new MemoryResources()
+  store.data.set('roles', [{ id: 'role-1', name: 'Legacy' }])
+  const result = await syncResources({
+    definitions: definitions({ roles: [{ type: 'roles', key: 'legacy', data: { name: 'Legacy' }, delete: true }] }),
+    reader: store, writer: store, confirmDestructive: 'false' as never,
+  })
+  assert.equal(result.status, 'blocked')
+  assert.deepEqual(store.writes, [])
+})
+
+test('旧项目不能把不完整的 Access 或 Permission 当成缺失并重复创建', async () => {
+  const store = new MemoryResources()
+  const grant = { policy: 'p', role: 'r', user: null }
+  const rule = { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] }
+  for (const missing of ['access', 'permissions'] as const) {
+    store.data.set('access', [missing === 'access' ? { id: 1, policy: 'p', role: 'r' } : { id: 1, ...grant }])
+    store.data.set('permissions', [missing === 'permissions' ? { id: 2, policy: 'p', collection: 'articles' } : { id: 2, ...rule }])
+    const result = await syncResources({
+      definitions: definitions({
+        access: [resource('access', { key: 'grant', data: grant })],
+        permissions: [resource('permissions', { key: 'read', data: rule })],
+      }), reader: store, writer: store,
+    })
+    assert.equal(result.status, 'blocked')
+    assert.deepEqual(store.writes, [])
+  }
+})
+
+test('旧项目不会因嵌套 JSON 键顺序不同反复更新权限', async () => {
+  const store = new MemoryResources()
+  const data = { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] }
+  const filters = { status: { _eq: 'published' }, title: { _nnull: true } }
+  store.data.set('permissions', [{ id: 1, ...data, permissions: { title: filters.title, status: filters.status } }])
+  const result = await syncResources({
+    definitions: definitions({ permissions: [resource('permissions', { key: 'read', data: { ...data, permissions: filters } })] }),
+    reader: store, writer: store,
+  })
+  assert.equal(result.operations[0]?.action, 'unchanged')
   assert.deepEqual(store.writes, [])
 })

@@ -14,7 +14,9 @@
 
 `resources.translations` 和 `resources.settings` 为兼容已有 V1 输入而允许省略；新 build 始终输出数组。settings 是 Directus singleton，最多一条，只允许受控 scalar 字段。翻译按 `data.key + data.language` 校验唯一性，条件数组保留声明顺序。字段条件、settings 和翻译资源的属性约束与示例见 [Schema DSL](./schema-dsl.md)。
 
-Manifest 不包含函数、解析后的 secret 或生成时间戳。配套 Schema 位于 `schemas/manifest.schema.json`。
+Manifest 不包含函数或生成时间戳。配套 Schema 位于 `schemas/manifest.schema.json`。
+
+DSL 是受信任的可执行代码。资源引用环境变量时用 `env()` 保留占位符，切勿直接读取凭据或硬编码。`build` 不加载项目 `.env`，会拦截误写入声明值的常见进程凭据（如 `ADMIN_TOKEN`、`ADMIN_PASSWORD`、`DB_PASSWORD`、`SECRET`、`LICENSE_KEY`）。这项检查无法识别所有自定义或转换过的敏感信息，提交前仍需审查生成文件。
 
 ## 新鲜度检查
 

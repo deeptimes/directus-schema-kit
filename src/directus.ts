@@ -1,5 +1,7 @@
+import { isResourceId } from './resource-match.js'
 import { DskError } from './errors.js'
-import { credentialText } from './redaction.js'
+import { isSupportedDirectusVersion } from './project.js'
+import { containsCredential, credentialText } from './redaction.js'
 import type { CollectionDefinition, DirectusState, FieldDefinition, RelationDefinition, ResourceRecord } from './types.js'
 
 interface DirectusResponse<T> { data: T; meta?: { filter_count?: number } }
@@ -32,6 +34,8 @@ export class DirectusReader {
       this.get<DirectusState['fields']>('/fields'),
       this.readRelations(),
     ])
+    assertIdentities(collections, 'collections')
+    assertIdentities(fields, 'fields')
     return { collections, fields, relations }
   }
 
@@ -41,6 +45,7 @@ export class DirectusReader {
     if (rows.some(row => !named(row?.collection) || !named(row.field) || (row.related_collection !== null && !named(row.related_collection)))) {
       throw new DskError('Directus 返回的关系缺少集合或字段信息', 'CONNECTION_ERROR')
     }
+    assertIdentities(rows, 'relations')
     return rows
   }
 
@@ -49,6 +54,7 @@ export class DirectusReader {
     params.set('fields', (options.fields ?? ['*']).join(','))
     params.set('limit', String(options.limit ?? 100))
     params.set('offset', String(options.offset ?? 0))
+    if (options.offset !== undefined) params.set('sort', 'id')
     for (const [field, value] of Object.entries(options.filter ?? {})) {
       if (value === null) params.set(`filter[${field}][_null]`, 'true')
       else params.set(`filter[${field}][_eq]`, String(value))
@@ -58,9 +64,8 @@ export class DirectusReader {
 
   async listSystemResource(endpoint: string): Promise<Array<Record<string, unknown>>> {
     if (endpoint === 'settings') return [await this.readObject('settings')]
-    if (endpoint === 'translations') return this.listAll(endpoint)
     if (endpoint === 'permissions') return this.listStoredPermissions()
-    return this.get<Array<Record<string, unknown>>>(`/${endpoint}?limit=-1`)
+    return this.listAll(endpoint)
   }
 
   async readObject(endpoint: string, fields = '*'): Promise<Record<string, unknown>> {
@@ -88,15 +93,15 @@ export class DirectusReader {
 
   async listAll(endpoint: string, primaryKey = 'id', fields = '*'): Promise<Array<Record<string, unknown>>> {
     const rows: Array<Record<string, unknown>> = []
-    const seen = new Set<string | number>()
+    const seen = new Set<string>()
     for (;;) {
       const query = new URLSearchParams({ limit: '100', offset: String(rows.length), sort: primaryKey, fields })
       const page = await this.get<Array<Record<string, unknown>>>(`/${endpoint}?${query}`)
       if (!page.length) return rows
       for (const row of page) {
         const id = row[primaryKey]
-        if ((typeof id !== 'string' && typeof id !== 'number') || seen.has(id)) throw new DskError(`Directus ${endpoint} 分页不完整或主键重复`, 'CONNECTION_ERROR')
-        seen.add(id)
+        if (!isResourceId(id) || seen.has(String(id))) throw new DskError(`Directus ${endpoint} 分页不完整或主键重复`, 'CONNECTION_ERROR')
+        seen.add(String(id))
         rows.push(row)
       }
     }
@@ -126,8 +131,7 @@ export class DirectusReader {
 
   async getCustomPermissionRulesEnabled(): Promise<boolean> {
     const info = await this.getData<{ version?: string }>('/server/info')
-    if (info.version?.startsWith('11.')) return true
-    if (!info.version?.startsWith('12.')) throw new DskError('无法识别 Directus 服务版本', 'CONNECTION_ERROR')
+    if (!isSupportedDirectusVersion(info.version)) throw new DskError('未知或不支持的 Directus 服务版本', 'CONNECTION_ERROR')
     const license = await this.getData<{
       entitlements?: { custom_permission_rules_enabled?: { default?: boolean; override?: boolean } }
     }>('/license')
@@ -139,7 +143,7 @@ export class DirectusReader {
 
   private async get<T>(pathname: string): Promise<T> {
     const data = await this.getData<T>(pathname)
-    if (!Array.isArray(data)) throw new DskError(`Directus ${pathname} 返回了无效数据`, 'CONNECTION_ERROR')
+    if (!Array.isArray(data) || data.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new DskError(`Directus ${pathname.split('?')[0]} 返回了无效数据`, 'CONNECTION_ERROR')
     return data
   }
 
@@ -148,22 +152,25 @@ export class DirectusReader {
   }
 
   private async getPayload<T>(pathname: string): Promise<DirectusResponse<T>> {
+    assertPath(pathname)
+    const [endpoint, query] = pathname.split('?')
+    const filtered = query?.includes('filter%5B')
     let response: Response
     try {
       response = await this.fetcher(`${this.url}${pathname}`, {
-        method: 'GET',
+        method: 'GET', redirect: 'manual',
         headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
         signal: AbortSignal.timeout(this.timeoutMs),
       })
     } catch (error) {
-      throw new DskError(`读取 Directus ${pathname} 失败`, 'CONNECTION_ERROR', [redact(error instanceof Error ? error.message : String(error), this.token)])
+      throw new DskError(`读取 Directus ${endpoint} 失败`, 'CONNECTION_ERROR', filtered ? [] : [redact(error instanceof Error ? error.message : String(error), this.token)])
     }
     if (!response.ok) {
-      const message = await safeResponseMessage(response)
-      throw new DskError(`读取 Directus ${pathname} 失败: HTTP ${response.status}`, 'CONNECTION_ERROR', message ? [redact(message, this.token)] : [])
+      const message = filtered ? null : await safeResponseMessage(response)
+      throw new DskError(`读取 Directus ${endpoint} 失败: HTTP ${response.status}`, 'CONNECTION_ERROR', message ? [redact(message, this.token)] : [])
     }
     const payload = await response.json().catch(() => null) as DirectusResponse<T> | null
-    if (!payload || payload.data === undefined || payload.data === null) throw new DskError(`Directus ${pathname} 返回了无效数据`, 'CONNECTION_ERROR')
+    if (!payload || Object.hasOwn(payload, 'errors') || payload.data == null) throw new DskError(`Directus ${endpoint} 返回了无效数据`, 'CONNECTION_ERROR')
     return payload
   }
 }
@@ -242,22 +249,28 @@ export class DirectusWriter {
   }
 
   private async request<T = void>(pathname: string, method: 'POST' | 'PATCH' | 'DELETE', body?: unknown): Promise<T> {
+    assertPath(pathname)
     let lastError: unknown
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       let response: Response | undefined
       try {
         response = await this.fetcher(`${this.url}${pathname}`, {
-          method,
+          method, redirect: 'manual',
           headers: { 'Content-Type': 'application/json', ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
           ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           signal: AbortSignal.timeout(this.timeoutMs),
         })
         if (response.ok) {
-          if (response.status === 204) return undefined as T
-          const payload = await response.json() as { data: T }
+          if (response.status === 204 && method !== 'POST') return undefined as T
+          const payload = await response.json().catch(() => null) as { data: T } | null
+          if (!payload || Object.hasOwn(payload, 'errors') || !payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) {
+            throw new Error('Directus 写入回执无效，请重新读取实例')
+          }
+          if (method === 'POST' && !['/collections', '/relations'].includes(pathname) && !pathname.startsWith('/fields/')
+            && !isResourceId((payload.data as ResourceRecord).id)) throw new Error('创建后缺少主键')
           return payload.data
         }
-        const message = await safeResponseMessage(response)
+        const message = containsCredential(body) ? '[REDACTED]' : await safeResponseMessage(response)
         const error = new Error(`${method} ${pathname}: HTTP ${response.status}${message ? ` - ${redact(message, this.token)}` : ''}`)
         if (method !== 'PATCH' || !isRetryableStatus(response.status) || attempt === this.maxAttempts) throw error
         await this.sleeper(retryDelay(response, attempt))
@@ -278,10 +291,32 @@ export class DirectusWriter {
   }
 }
 
+function assertIdentities(rows: ResourceRecord[], type: string): void {
+  const seen = new Set<string>()
+  for (const row of rows) {
+    const keys = type === 'collections' ? [row.collection] : [row.collection, row.field]
+    // Directus 内置关系可复用同一外键，例如 directus_access.policy 分别反向关联 roles 和 users。
+    const system = type === 'relations' && String(row.collection).startsWith('directus_') && (row.meta as ResourceRecord | null)?.system === true
+    const id = JSON.stringify(system ? [...keys, (row.meta as ResourceRecord).one_field] : keys)
+    if (keys.some(key => typeof key !== 'string' || !key.trim()) || seen.has(id)) {
+      throw new DskError(`Directus ${type} 身份缺失或重复`, 'CONNECTION_ERROR')
+    }
+    seen.add(id)
+  }
+}
+
+// encodeURIComponent 保留点段，URL 规范化时会改变请求目标。
+function assertPath(pathname: string): void {
+  if (pathname.split('?')[0]!.slice(1).split('/').some(part => !part || part === '.' || part === '..')) {
+    throw new DskError('Directus 请求路径包含无效的资源标识', 'VALIDATION_ERROR')
+  }
+}
+
 async function safeResponseMessage(response: Response): Promise<string | null> {
   try {
     const payload = await response.json() as { errors?: Array<{ message?: string }> }
-    return payload.errors?.[0]?.message?.slice(0, 300) ?? null
+    const message = payload.errors?.[0]?.message
+    return typeof message === 'string' ? message : null
   } catch {
     return null
   }
@@ -309,7 +344,7 @@ function retryDelay(response: Response, attempt: number): number {
 
 function redact(value: string, token?: string): string {
   const message = token ? value.split(token).join('[REDACTED]') : value
-  return credentialText(message) ? '[REDACTED]' : message
+  return credentialText(message) ? '[REDACTED]' : message.slice(0, 300)
 }
 
 function sleep(milliseconds: number): Promise<void> {

@@ -1,3 +1,4 @@
+import { containsCredential, sensitive } from './redaction.js'
 import type { DirectusState, Manifest, Plan, PlanAction, PlanChange, PlanOperation } from './types.js'
 
 const safeCollectionMeta = [
@@ -16,7 +17,16 @@ const safeRelationMeta = ['sort_field'] as const
 export function createPlan(manifest: Manifest, state: DirectusState, targetUrl: string, databaseClient?: string): Plan {
   const operations = compareDeclaredSchema(manifest, state, databaseClient)
   const summary: Record<PlanAction, number> = { create: 0, update: 0, unchanged: 0, conflict: 0, dangerous: 0 }
-  for (const item of operations) summary[item.action]++
+  for (const item of operations) {
+    summary[item.action]++
+    // apply 按路径从 Manifest 取值。暴露给 SDK 和 CLI 的 Plan 不需要包含原始凭据。
+    for (const change of item.changes) {
+      if (sensitive.test(change.path) || (change.path === 'schema.default_value' && sensitive.test(item.resource))
+        || containsCredential(change.current) || containsCredential(change.target)) {
+        change.current = change.target = '[REDACTED]'
+      }
+    }
+  }
   return { planVersion: 1, manifestDigest: manifest.source.digest, target: { url: new URL(targetUrl).origin }, operations, summary }
 }
 
@@ -121,7 +131,7 @@ export function extraSchema(state: DirectusState, operations: PlanOperation[]) {
     for (const row of rows) {
       if (row.collection.startsWith('directus_') && (type === 'collection' || (row.meta as { system?: boolean } | null)?.system)) continue
       const key = type === 'collection' ? row.collection : row.collection + '.' + String(row.field)
-      // Directus 12.7 这个内置字段缺少 meta.system 标记。仍须报告系统集合上的项目扩展。
+      // Directus 12.8.0 的这个内置字段缺少 meta.system 标记。仍须报告系统集合上的项目扩展。
       if (type === 'field' && key === 'directus_deployments.webhook_secret') continue
       if (!declared.has(type + ':' + key)) extra.push({ type, key, status: 'unmanaged' })
     }

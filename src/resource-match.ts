@@ -61,6 +61,7 @@ export function requiresCustomPermissionRules(definitions: ResourceDefinitions):
 export function orderedDefinitions(definitions: ResourceDefinitions): ResourceDefinition[] {
   const all = resourceOrder.flatMap((type) => definitions[type] ?? [])
   const byKey = new Map(all.map((item) => [`${item.type}.${item.key}`, item]))
+  if (byKey.size !== all.length) throw new DskError('同一类型的系统资源 key 重复', 'VALIDATION_ERROR')
   const result: ResourceDefinition[] = []
   const visited = new Set<string>()
   const visiting = new Set<string>()
@@ -100,8 +101,8 @@ function resolveValue(value: DeclarativeValue | Record<string, DeclarativeValue>
       return id
     }
     if ('$env' in value) {
-      const result = environment[value.$env]
-      if (result === undefined) throw new DskError(`环境变量不存在: ${value.$env}`, 'VALIDATION_ERROR')
+      const result = Object.hasOwn(environment, value.$env) ? environment[value.$env] : undefined
+      if (typeof result !== 'string') throw new DskError(`环境变量不存在: ${value.$env}`, 'VALIDATION_ERROR')
       return result
     }
     const id = systemIds.get(value.$system as SystemResourceKey)
@@ -114,6 +115,12 @@ function resolveValue(value: DeclarativeValue | Record<string, DeclarativeValue>
 export function resolveResourceData(definition: ResourceDefinition, ids: Map<string, Id>, systems: Map<SystemResourceKey, Id>,
   environment: Record<string, string>, allowUnresolved = false): Row {
   const resolved = resolveValue(definition.data, ids, systems, environment, allowUnresolved) as Row
+  for (const [field, value] of Object.entries(definition.data)) {
+    if (!object(value) || !isMarker(value) || !('$env' in value)) continue
+    if ((identityFields[definition.type].includes(field) || links[definition.type]?.[field]) && !isResourceId(resolved[field])) {
+      throw new DskError(`${definition.type}.${definition.key}.${field} 的环境变量不能是空值`, 'VALIDATION_ERROR')
+    }
+  }
   // 兼容旧声明的 CSV，按 Directus API 的数组形式读写和比较。
   if (definition.type === 'policies' && typeof resolved.ip_access === 'string') resolved.ip_access = csv(resolved.ip_access)
   if (definition.type === 'permissions' && typeof resolved.fields === 'string') resolved.fields = csv(resolved.fields)

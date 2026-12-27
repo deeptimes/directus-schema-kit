@@ -83,22 +83,28 @@ test('DirectusWriter 从错误详情中脱敏 token', async () => {
 
 test('DirectusReader 根据实际服务版本与许可判断自定义权限规则能力', async () => {
   for (const fixture of [
-    { version: '11.17.4', entitlement: { default: false }, enabled: true },
-    { version: '12.5.1', entitlement: { default: false }, enabled: false },
-    { version: '12.5.1', entitlement: { default: true }, enabled: true },
-    { version: '12.5.1', entitlement: { default: false, override: true }, enabled: true },
-    { version: '12.5.1', entitlement: { default: true, override: false }, enabled: false },
+    { entitlement: { default: false }, enabled: false },
+    { entitlement: { default: true }, enabled: true },
+    { entitlement: { default: false, override: true }, enabled: true },
+    { entitlement: { default: true, override: false }, enabled: false },
   ]) {
     const fetcher: typeof fetch = async (input, init) => {
       assert.equal(init?.method, 'GET')
       const pathname = new URL(String(input)).pathname
-      if (pathname === '/server/info') return Response.json({ data: { version: fixture.version } })
+      if (pathname === '/server/info') return Response.json({ data: { version: '12.8.0' } })
       assert.equal(pathname, '/license')
-      assert.notEqual(fixture.version, '11.17.4')
       return Response.json({ data: { status: 'active', entitlements: { custom_permission_rules_enabled: fixture.entitlement } } })
     }
     const reader = new DirectusReader('http://localhost:8055', 'secret', 1000, fetcher)
     assert.equal(await reader.getCustomPermissionRulesEnabled(), fixture.enabled)
+  }
+})
+
+test('旧版或未知服务版本不能绕过自定义权限规则许可检查', async () => {
+  for (const version of ['11.17.4', '12.7.0', '13.0.0', undefined]) {
+    const fetcher: typeof fetch = async () => Response.json({ data: { version } })
+    const reader = new DirectusReader('http://localhost:8055', 'secret', 1000, fetcher)
+    await assert.rejects(() => reader.getCustomPermissionRulesEnabled(), /Directus 服务版本/)
   }
 })
 
@@ -108,7 +114,7 @@ test('DirectusReader 不将缺失许可信息或查询失败当作支持自定�
     Response.json({ errors: [{ message: 'forbidden' }] }, { status: 403 }),
   ]) {
     const fetcher: typeof fetch = async (input) => new URL(String(input)).pathname === '/server/info'
-      ? Response.json({ data: { version: '12.5.1' } })
+      ? Response.json({ data: { version: '12.8.0' } })
       : response
     const reader = new DirectusReader('http://localhost:8055', 'secret', 1000, fetcher)
     await assert.rejects(() => reader.getCustomPermissionRulesEnabled())
@@ -197,4 +203,83 @@ test('translations 使用分页官方 GET，更新与删除按实例 ID 路由',
   assert.equal(requests[2]?.url.pathname, '/translations/one%2Ftwo')
   assert.deepEqual(requests[2]?.body, { value: '太阳\n☀️' })
   assert.equal(requests[3]?.method, 'DELETE')
+})
+
+test('读取和写入均拒绝重定向，地址段不能被规范化到父路径', async () => {
+  const redirects: Array<RequestRedirect | undefined> = []
+  const fetcher: typeof fetch = async (_, options) => {
+    redirects.push(options?.redirect)
+    return new Response(null, { status: 307, headers: { Location: '/other' } })
+  }
+  const writer = new DirectusWriter('http://localhost', undefined, 1000, 1, fetcher)
+  await assert.rejects(new DirectusReader('http://localhost', undefined, 1000, fetcher).readRelations())
+  await assert.rejects(writer.deleteItem('articles', 1))
+  assert.deepEqual(redirects, ['manual', 'manual'])
+  for (const value of ['.', '..', '']) await assert.rejects(writer.deleteItem('articles', value))
+  assert.equal(redirects.length, 2)
+})
+
+test('拒绝错误与数据混杂的响应、无效写入回执和重复的 Schema 身份', async () => {
+  const errors = [{ message: 'incomplete' }]
+  const reader = new DirectusReader('http://localhost', undefined, 1000, async () => Response.json({ data: [], errors }))
+  await assert.rejects(reader.readRelations(), /无效/)
+  for (const payload of [{}, { data: null }, { data: { id: 1 }, errors }]) {
+    let attempts = 0
+    const writer = new DirectusWriter('http://localhost', undefined, 1000, 3, async () => {
+      attempts++
+      return Response.json(payload)
+    })
+    await assert.rejects(writer.createItem('articles', {}), /创建结果不确定/)
+    assert.equal(attempts, 1)
+    await assert.rejects(writer.updateItem('articles', 1, {}), /写入 Directus 失败/)
+  }
+  const duplicate = new DirectusReader('http://localhost', undefined, 1000, async url =>
+    Response.json({ data: String(url).endsWith('/collections') ? [{ collection: 'a' }, { collection: 'a' }] : [] }))
+  await assert.rejects(duplicate.readState(), /重复/)
+})
+
+test('旧项目读取角色也按实际页长翻页，查询失败不回显筛选条件', async () => {
+  const fetcher: typeof fetch = async input => {
+    const url = new URL(String(input))
+    if (url.pathname.includes('items')) return new Response(null, { status: 403 })
+    const offset = Number(url.searchParams.get('offset'))
+    return Response.json({ data: offset < 2 ? [{ id: offset }] : [] })
+  }
+  const reader = new DirectusReader('http://localhost', undefined, 1000, fetcher)
+  assert.deepEqual(await reader.listSystemResource('roles'), [{ id: 0 }, { id: 1 }])
+  await assert.rejects(reader.listItems('articles', { filter: { token: 'test-value' } }), (error: Error) =>
+    error.message.includes('403') && !error.message.includes('test-value'))
+})
+
+test('系统关系可以通过同一外键指向不同反向字段，普通关系仍需唯一', async () => {
+  const relation = { collection: 'directus_access', field: 'policy', related_collection: 'directus_policies' }
+  const data = ['roles', 'users'].map(one_field => ({ ...relation, meta: { system: true, one_field } }))
+  const reader = new DirectusReader('http://localhost', undefined, 1000, async () => Response.json({ data }))
+  assert.equal((await reader.readRelations()).length, 2)
+  for (const row of data) row.collection = 'articles'
+  await assert.rejects(reader.readRelations(), /重复/)
+})
+
+test('创建记录和系统资源后未收到主键时不重试或报告成功', async () => {
+  let calls = 0
+  const writer = new DirectusWriter('http://localhost', undefined, 1000, 3, async () => {
+    calls++
+    return Response.json({ data: {} })
+  })
+  await assert.rejects(writer.createSystemResource('folders', {}), /创建结果不确定/)
+  await assert.rejects(writer.createItem('articles', {}), /创建结果不确定/)
+  assert.equal(calls, 2)
+})
+
+test('无效回执、长错误和网络异常不泄露响应片段、部分凭据或过滤值', async () => {
+  const hidden = (error: unknown) => !/fake-pin|synthetic/.test(JSON.stringify(error))
+  const writer = new DirectusWriter('http://localhost', undefined, 1000, 1, async () => new Response('fake-pin'))
+  await assert.rejects(writer.updateItem('articles', 1, {}), hidden)
+  const token = 'synthetic-credential'
+  const reader = new DirectusReader('http://localhost', token, 1000, async input => {
+    if (String(input).includes('/items/')) throw new Error(String(input))
+    return Response.json({ errors: [{ message: 'x '.repeat(145) + token }] }, { status: 400 })
+  })
+  await assert.rejects(reader.readRelations(), hidden)
+  await assert.rejects(reader.listItems('articles', { filter: { slug: 'fake-pin' } }), hidden)
 })

@@ -11,12 +11,10 @@ DSK 不是单纯的 Schema 生成器，也不是部署工具。它先解决 Dire
 | 可复现 | 在 Studio 里点出来的 collection、字段、meta 无法版本化；清空后要重新点一遍 | 用固定 TypeScript DSL 声明模型；`build` 生成确定性 Manifest；`apply` 可重复执行 |
 | 人机协作 | AI 可以改数据库，人只能点 Studio；双方不清楚对方做了什么 | 人和 AI 共用 `dsk/` 声明面；`plan` 显示实例与声明的差异；执行层只消费 Manifest |
 | 标准化 | 每个新项目用不同方式搭后端，约束不一致 | `init` 统一工作区；严格 DSL、离线校验、风险分级和安全规则作为底座 |
-| 快速重建 | 个人开发没时间反复修环境；需要清空后快速回到完成态 | `clean` / `reset` 清理本地实例；`resources apply` + `seed` 重建资源和基础数据 |
+| 快速重建 | 开发中需要反复清空数据或重建模型 | 按范围选择 `clean`、`clear` 或 `reset`，再用声明与 Seed 恢复开发状态 |
 | 跨环境 | 本地完成后要交付到测试 / 生产 | 官方 `d6s` 负责同步，DSK 可离线检查导出文件 |
 
-一句话：**DSK 把“本地开发实例里点出来的状态”变成可审查、可重复、可重建的声明式状态。**
-
-DSK 的核心不是“同步”，而是“本地状态的可复现”。跨环境同步是第二层问题；不能用生产同步的需求反过来破坏本地作者层的确定性。
+**正式业务数据模型的唯一来源是 `dsk/` 中的代码声明。** 开发实例可以按声明重建。消费项目独立管理生产凭据和跨环境同步。详见[产品原则](../maintainer/roadmap.md#产品原则)。
 
 ## 2. 定位
 
@@ -86,8 +84,8 @@ DSK 是 **local-first 的声明式 provisioning 工具**。
 - **作者层**只表达意图，不直接连接实例。人和 AI 的改动都通过 git diff 可见。
 - **构建 / 校验层**把声明编译成扁平、确定性的 Manifest，并拒绝重复、缺失引用、过期产物。
 - **本地执行层**把 Manifest 与本地实例比较，先 plan 再 apply；不把实例状态反推成源码。
-- **本地实例**是验证场，不是跨环境的事实来源；跨环境的事实来源是“已经 apply 过的 dev 状态”。
-- **发布层**由 d6s 独立完成；DSK 不参与目标环境的写入。
+- **本地实例**用于验证声明和临时建模。实例内容可能超出声明，导出前须核对差异。
+- **发布层**由消费项目调用 d6s 从核对过的实例导出并同步。DSK 不参与目标环境的写入。
 
 ## 5. 状态模型
 
@@ -104,7 +102,7 @@ DSK 相关状态如下，且它们不能自动互相回写：
 关键规则：
 
 - `dsk/` → Manifest → 本地实例，是单向执行链。
-- 直接改 Studio 造成的差异会在下一次 `plan` 中出现；DSK 不会自动把它写回 `dsk/`。
+- `plan` 比较已声明的 Schema，`status` 还会列出实例额外项。Studio 中的修改不会自动写回 `dsk/`。
 - d6s `pull` 只把 dev 实例的配置写入发布文件，不会写入 `dsk/`。
 - `d6s diff` 预览本次同步操作。目标独有对象在 merge 中可能不可见。用独立导出核对后，由维护者决定是否调整声明或恢复目标。
 
@@ -114,20 +112,20 @@ DSK 不能物理阻止 AI 直接操作数据库；它提供的是可审计的默
 
 - 人和 AI 都通过 `dsk/` 表达改动，改动进入 git diff。
 - AI 执行 `build` / `validate` / `plan` / `apply`，并把 Plan 作为审查面；不绕过 Manifest 直接写实例。
-- 人在 Studio 探索模型和界面后，需要保留的改动回写 `dsk/`；不回写的改动会在下一次 `plan` 中显示为 drift。
-- 绕过 DSK 的 API / SQL 修改不会自动进入 `dsk/`，因此不能成为跨环境交付的一部分。
+- Studio 中临时创建的业务模型允许在开发清理时被破坏。要正式采用，先回写 `dsk/` 并审查。
+- d6s 从实例导出，可能包含尚未回写的改动。消费项目发布前应核对导出范围，避免把临时模型一并发布。
 
 ### 变更发起权
 
 这条治理原则贯穿项目早期、中期和后期：
 
 - **Schema 和 DSK 管理的系统配置**（settings、folders、roles、policies、access、permissions、presets、translations）：变更应从 `dsk/` 发起，先应用到本地 dev，再由 d6s 发布到目标环境。
-- **Studio** 用于探索模型、验证编辑体验和编辑业务内容。任何需要长期保留的 Schema / 系统配置修改，必须回写 `dsk/`；Studio 不是受管配置的 source of truth。
+- **Studio** 用于探索模型、验证编辑体验和编辑业务内容。需要长期保留的业务模型和受管配置须回写 `dsk/`。
 - **DSK 不直接写生产**；“由 DSK 发起”指的是作者层和 dev 实例，生产执行仍由 d6s 完成。
 - **业务内容、文件、用户**各环境自管，不属于 DSK / d6s 的系统配置同步范围。
 - **DSK 尚未管理的系统配置**（如 flows、dashboards、部分 settings）必须明确 owner：由 Studio 维护、由 d6s 同步，或后续纳入 DSK；不能默认 DSK 会处理。
 - **紧急生产修改**只能作为明确例外：记录原因、尽快回写 `dsk/`，否则下一次发布会出现 drift 或被覆盖。
-- `clean` / `reset` 只用于一次性 dev 实例；它们不是生产回滚或备份工具。代码层用 `safety.environment` + allowlist 收紧目标，但私网生产如果被显式加入 allowlist 仍可能连接，因此仍需流程审查。
+- `clean`、`clear`、`reset` 只用于可重建的本地开发实例。生产备份与回滚由消费项目负责。
 
 v3.0 的实际识别边界见 [配合 Directus 开发](./directus-development.md) 的“Studio 修改与 DSK 的识别边界（v3.0）”一节。
 
@@ -166,6 +164,7 @@ dsk reset（清理本地业务环境，保留管理员 / settings / License）
 
 - 顺序不能反：Schema 必须先于依赖它的 permissions、presets 和 seed。
 - `clean` 只清业务记录，保留结构和资源，适合只重置内容。
+- `clear` 用于重新建模，清除声明的自定义集合及相关关系字段。未声明集合指向目标的字段也会删除。
 - `reset` 会删除自定义 Schema、业务资源、普通用户、上传文件和文件夹；执行前必须审查完整计划。
 - 重建依赖 `dsk/` 和 Seed 的完整性；如果某个手工配置没有回写 DSK，reset 后就会丢失。这正是 DSK 要解决的问题。
 
@@ -175,7 +174,7 @@ dsk reset（清理本地业务环境，保留管理员 / settings / License）
 
 - DSK 只写本地实例，不连接 staging / production。
 - [离线比较 SDK](./offline-comparison.md) 读取独立采集的 d6s 文件和报告，与 Manifest V1 及补充声明双向核对。复用 Plan 的 Schema 比较、status 的额外对象枚举和资源身份规则。开发库登记、官方 `id_map.json`、发布器维护的验收基线分别管理。
-- 连接层已强制 `safety.environment=development` 和 host allowlist：默认 loopback、`10.0.0.0/8`、`192.168.0.0/16`、`.local`；`172.16.0.0/12` 与公网默认拒绝，其他私网地址需在 `safety.allowedHosts` 显式加入。私网生产实例仍可能被显式加入，因此“不写生产”仍是流程约束加配置审查，而不是靠地址猜测。
+- [开发连接限制](#开发连接与生产隔离)无法区分同一允许网段内的开发和生产实例。开发与发布流程必须分开管理目标地址和凭据。
 - 不在目标主机上执行普通的 `dsk resources apply` 作为发布手段。那会让 DSK 进入生产写路径，也会绕过发布审查。
 - 跨环境发布由官方 d6s 负责；DSK 不替代 d6s，也不替代官方备份 / 恢复能力。
 
@@ -202,7 +201,7 @@ dsk/ 源码
 
 ### 8.3 d6s 的约束
 
-- 官方最低 Directus 12.2.0；本项目按 12.3+ 基线使用。两端版本（含 patch）和数据库 vendor 必须完全一致。
+- DSK 支持 Directus `>=12.8.0 <13` 正式版，当前仅验证 12.8.0。同步两端的版本（含 patch）和数据库 vendor 必须完全一致。
 - 需要两端 admin token。
 - 默认 `merge` 只新增和更新；`mirror` 删除需要显式确认。
 - Schema 先应用，Configuration 后在服务端事务中导入；两者不是同一个事务，失败后要重新 `diff` 再 `push`。
@@ -212,7 +211,7 @@ dsk/ 源码
 - 资源选择不缩小 Schema；Schema 用 `--collections` / `--exclude-collections` 单独控制。只同步配置时用 `--no-schema`。
 - 默认不同步 users；users 不在范围内时，源端 user 维度的 access grant 会从同步范围中丢弃，目标端已有授权不会被 mirror 删除。
 - 不要用 `--allow-drift` 绕过版本 / vendor 不一致；应先对齐环境。
-- 固定已验证的 CLI 版本，见[兼容性](./compatibility.md)和[官方命令参考](https://directus.com/docs/guides/environment-sync/reference)。
+- 推荐固定 `@directus/cli@12.5.2`。CLI 与服务端独立版本化，见[兼容性](./compatibility.md)和[官方命令参考](https://directus.com/docs/guides/environment-sync/reference)。
 
 ### 8.4 内容与数据
 
@@ -299,21 +298,20 @@ d6s 使用 `id_map` 记录源 / 目标记录的对应关系；同一条逻辑记
 - Manifest 不包含解析后的 secret；凭证只放本地环境配置，不进入版本控制。
 - `plan` 是全量只读预检；出现 conflict / dangerous 时，普通 `apply` 阻断全部 Schema 写入。
 - 资源删除必须显式 `delete: true` 并额外 `--confirm-destructive`；普通 apply 不删除未声明资源。
-- `clean` / `reset` 只在一次性本地实例或初期建模使用；执行前展示完整计划，真实执行需交互确认或显式 `--confirm`。
+- [开发环境清理](./cli-reference.md#开发环境清理)须交互确认或显式 `--confirm`。`clean` 清空全部业务记录，`clear` 删除声明的集合以及相关自定义关系字段，包括临时集合指向目标的字段，`reset` 重置整个开发业务环境。
 - `reset` 保护 `directus_settings`、管理员、License 和 Public policy；自定义 Schema、业务资源、普通用户和上传文件会被清理。
 - d6s 发布前必须 `diff`；`mirror`、`admin_access`、settings、flow 端点、user 维度授权都需要单独 review。
 - 生产发布使用独立凭证和审批流程；DSK 的本地 `ADMIN_TOKEN` 不应指向生产。
 
-### 生产保护（已实现）
+### 开发连接与生产隔离
 
-已确认需要代码级硬性阻止，不能只靠文档约定。当前实现：
+DSK 校验配置与目标地址。私网地址可能由多个环境共用，命中允许规则无法证明实例用途。
 
 - `dsk/config.json` 的 `safety.environment` 只接受 `development`；缺失或出现其他值时所有在线命令拒绝。
 - `safety.allowedHosts` 是显式附加 allowlist。默认允许 loopback、`10.0.0.0/8`、`192.168.0.0/16` 和 `.local`；**不默认允许 `172.16.0.0/12` 和公网地址**。dev 地址变化时在 `allowedHosts` 中显式加入（例如 `172.20.0.0/24`）；公网地址和过宽 CIDR 在配置校验阶段拒绝。
 - `doctor` 展示解析出的 host、命中的 allowlist 规则和是否允许。
-- `doctor`、`plan`、`apply`、`resources apply`、`seed`、`clean`、`reset` 统一经过 `directusConnection` 的目标校验；目标地址不能只靠 `.env` 静默切换。
-- 生产发布只走 d6s；DSK 的本地 `ADMIN_TOKEN` 不进入生产。
-- 当前状态：代码和单元测试已实现；v3 本地矩阵继续覆盖命令级行为。
+- 在线命令通过 `directusConnection` 校验目标。三个清理命令的文本模式都展示目标 origin。启用受管登记且已有绑定时，`reset` 校验 `project_id`，`clean`、`clear` 维持原有地址检查。
+- DSK 开发工作区仅使用开发凭据。消费项目单独管理生产凭据并调用 d6s。离线比较 SDK 只读取导出证据，不连接实例或触发同步。
 
 ## 11. 关键决策
 
@@ -330,17 +328,17 @@ d6s 使用 `id_map` 记录源 / 目标记录的对应关系；同一条逻辑记
 | D9 | DEV 固定为本地实例，发布从本地 dev 开始 | 已确认；避免从不同人的本地或目标环境 pull 造成源漂移 |
 | D10 | d6s 资源范围显式选择 | 已确认；用 CLI flags 或 project config，不依赖默认全量 |
 | D11 | 业务内容各环境自管，初始 / 参考数据从 dev 起始 | 已确认；d6s 不同步内容，Seed 只做本地 bootstrap |
-| D12 | 增加代码级生产保护 | 已实现；`safety.environment=development` + host allowlist，默认阻止 `172.16.0.0/12` 与公网，可通过 `allowedHosts` 显式扩展 |
+| D12 | 限制开发连接范围 | 显式设置 `development` 并校验 host，`allowedHosts` 仅可追加允许的私网地址或网段。生产凭据单独保管 |
 | D13 | 资源改名不自动迁移 | 受管模式发现 ID 与业务键冲突时阻断，改名按显式迁移处理 |
 
-## 12. 开放问题
+## 12. 消费项目需要决定的事项
 
 - **默认同步范围**：起步建议 `roles`、`folders`、`presets`、`translations`（`roles` 已含 policies / access / permissions）；settings、flows、dashboards 的启用时机仍需逐项确认。
 - **初始 / 参考数据的交付机制**：方向和来源已确认（从 dev 起始），但具体用 Directus 导出 / 导入、一次性脚本还是独立工具，仍需设计。
 - **多人协作**：当前 DEV 是发布执行人的本地实例；如果未来多人开发，需要指定 release operator 或共享 dev。
-- **用户维度授权**：user-scoped access / preset 是否明确禁止跨环境声明？如果需要，如何建立稳定用户键。
+- **用户维度授权**由消费项目独立审计。DSK 继续检查声明的 Access、Permissions、角色继承和影响角色成员的混合绑定。
 - **settings 字段集合**：v3.0 已实现受控 scalar 白名单；License / AI / 存储 / 邮件 / 品牌图片等字段始终排除，后续是否扩展需单独评审。
-- **生产保护实现**：environment 标签和 host allowlist 的具体字段、默认值和迁移策略。
+- **发布流程**由消费项目管理，包括发布基线、数据库专项检查、人工处理差异、备份和回滚。
 - **版本范围**以[兼容性](./compatibility.md)中的验证矩阵为准，其他版本和数据库需单独验证。
 
 ## 13. 与现有文档的关系

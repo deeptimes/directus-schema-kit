@@ -86,6 +86,34 @@ test('缺失与未采集分开，范围不能静默缩小或变成空检查', ()
   }
 })
 
+test('从 JSON 调用时拒绝无效的实例约束、采集范围和缺少阻断标志的诊断', () => {
+  const input = fixture()
+  const check = (options: object) => compareSnapshot({ ...input, scope: { schema: ['articles'], resources: [] }, ...options })
+  for (const expected of [null, [], { projectID: 'target' }, { vendor: '' }, { directus: 12 }]) {
+    assert.throws(() => check({ expected }), DskError)
+  }
+  const { remote } = input
+  const { coverage } = remote.metadata
+  for (const patch of [{ schema: 'otherarticles' }, { schema: ['articles', null] }, { excludeCollections: 'other' },
+    { resources: ['roles', 'typo'] }]) {
+    const snapshot = { ...remote, metadata: { ...remote.metadata, coverage: { ...coverage, ...patch } } }
+    assert.throws(() => check({ remote: snapshot }), DskError)
+    assert.throws(() => check({ source: { snapshot } }), DskError)
+  }
+  const diagnostics = [{ resource: 'schema', code: 'INVALID_SCHEMA_FILE', message: '采集失败' }]
+  assert.throws(() => check({ remote: { ...remote, diagnostics } }), DskError)
+  for (const patch of [{ fields: [null] }, { relations: [{}] }, { systemFields: [{}] }]) {
+    const schema = { ...remote.schema, ...patch }
+    assert.throws(() => check({ remote: { ...remote, schema } }), DskError)
+  }
+})
+
+test('声明中的无效字段 schema 不能被当作空对象忽略', () => {
+  const input = fixture()
+  Object.assign(input.manifest.fields[1]!, { schema: 'unreadable' })
+  assert.throws(() => compareSnapshot(input), DskError)
+})
+
 test('只检查要求的集合和配置，缺少权限依赖、部分范围、排除项不会计入完整覆盖', () => {
   const input = fixture()
   const { remote } = input
@@ -272,6 +300,18 @@ test('相对 URL、备注和 JSON 文本中的短凭证赋值不出现在报告�
   assert.equal(report.issues.length, 4)
 })
 
+test('报告隐藏 Basic 凭证和编码后的 API Key 参数', () => {
+  const input = fixture()
+  input.manifest.fields[1]!.meta.options = {}
+  Object.assign(input.remote.schema!.fields[1]!.meta!, { options: {
+    note: 'Basic dXNlcjpwYXNz', preview: '/foo?api%5Fkey=short_secret',
+  } })
+  const report = compareSnapshot(input)
+  assert.equal(report.issues.length, 2)
+  assert.ok(report.issues.every(issue => issue.remote?.state === 'redacted'))
+  assert.doesNotMatch(JSON.stringify(report), /dXNlcjpwYXNz|short_secret/)
+})
+
 test('共享视图中含空格的敏感标签和嵌套查询参数也隐藏短值', () => {
   const input = fixture()
   const options = (value: string) => ({
@@ -370,6 +410,9 @@ test('额外系统 alias 及已有关系的补充属性参与检查，冲突或�
   remote.schema!.relations.push(current)
   const supplements = { fields: [alias], relations: [supplement] }
   assert.equal(compareSnapshot({ ...input, supplements }).blocked, false)
+  const inconsistent = structuredClone(remote)
+  inconsistent.schema!.fields.find((row) => row.field === 'user_owner')!.schema = { foreign_key_table: 'other' }
+  assert.throws(() => compareSnapshot({ manifest, remote: inconsistent, supplements }), DskError)
   assert.equal(Object.hasOwn(relation.meta, 'one_field'), false)
   const other = { manifest, remote: structuredClone(remote) }
   other.remote.schema!.fields.find((row) => row.field === 'user_owner')!.type = 'string'
@@ -426,6 +469,11 @@ test('关系显式声明外键或仅元数据时双向核对物理外键，省�
   assert.equal(check(null).blocked, false)
   assert.equal(check({}).blocked, true)
   assert.ok(check(null, source).diagnostics.some(d => d.code === 'SOURCE_MISMATCH'))
+  const inconsistent = structuredClone(input.remote)
+  inconsistent.schema!.fields.find(row => row.field === 'user_owner')!.schema = { foreign_key_table: 'directus_users', foreign_key_column: 'id' }
+  assert.throws(() => compareSnapshot({ ...input, remote: inconsistent, supplements: {
+    fields: [owner], relations: [{ ...relation, schema: null }],
+  } }), DskError)
   state.relations = [{ ...relation, schema: null }]
   assert.equal(check(null).blocked, false)
   assert.equal(check({}).blocked, true)
@@ -680,5 +728,65 @@ test('预览 changes=false 不能替代完整性、版本、实例或范围校�
     const report = compareSnapshot({ ...input, ...opts })
     assert.equal(report.blocked, true)
     assert.equal(report.complete, false)
+  }
+})
+
+test('从 JSON 恢复的快照不能绕过集合身份校验', () => {
+  const input = fixture()
+  const snapshot = structuredClone(input.remote)
+  snapshot.schema!.collections[0]!.schema = { name: 'other' }
+  assert.throws(() => compareSnapshot({ ...input, remote: snapshot }), DskError)
+  assert.throws(() => compareSnapshot({ ...input, source: { snapshot } }), DskError)
+})
+
+test('显式提供过旧的 Directus 版本时，缩小比较范围不能绕过版本检查', () => {
+  const input = fixture()
+  input.remote.metadata.directus = '12.7.0'
+  const report = compareSnapshot({ ...input, scope: { schema: false, resources: ['roles'] } })
+  assert.equal(report.complete, false)
+  assert.equal(report.blocked, true)
+})
+
+test('从 JSON 恢复的快照提供不支持的 d6s CLI 版本时，不能证明一致', () => {
+  const input = fixture()
+  const snapshot = structuredClone(input.remote)
+  snapshot.metadata.cliVersion = '14.0.0'
+  for (const options of [{ ...input, remote: snapshot }, { ...input, source: { snapshot } }]) {
+    const report = compareSnapshot(options)
+    assert.equal(report.complete, false)
+    assert.equal(report.blocked, true)
+    assert.ok(report.diagnostics.some(d => d.code === 'UNSUPPORTED_FORMAT' && d.blocking))
+  }
+})
+
+test('快照元数据失效或采集跳过 Schema 时，不得证明版本或数据库一致', () => {
+  const input = fixture()
+  const { remote } = input
+  const scope = { schema: false as const, resources: ['roles' as const] }
+  const expected = { directus: '12.8.0', vendor: 'postgres' }
+  for (const patch of [{ directus: {} }, { vendor: 'invalid' }, { snapshotVersion: 0 }]) {
+    const target = { ...remote, metadata: { ...remote.metadata, ...patch } } as DirectusSnapshot
+    const report = compareSnapshot({ ...input, remote: target })
+    assert.equal(report.complete, false)
+    assert.equal(report.blocked, true)
+  }
+  remote.metadata.coverage.schema = false
+  assert.equal(compareSnapshot({ ...input, scope }).blocked, false)
+  assert.equal(compareSnapshot({ ...input, scope, expected }).complete, false)
+  remote.metadata.coverage.schema = 'all'
+  remote.diagnostics.push({ resource: 'schema', code: 'INVALID_SCHEMA_FILE', message: '文件无效', blocking: true })
+  assert.equal(compareSnapshot({ ...input, scope, expected }).blocked, true)
+})
+
+test('Access 未读取 role 时不能推断为纯个人授权，受影响的范围必须阻断', () => {
+  const input = fixture()
+  const incomplete = structuredClone(input.remote)
+  incomplete.resources.access = [{ id: 'a', user: 'private-user', policy: 'p' }]
+  for (const options of [{ ...input, remote: incomplete }, { ...input, source: { snapshot: incomplete } }]) {
+    const report = compareSnapshot(options)
+    assert.equal(report.complete, false)
+    assert.equal(report.blocked, true)
+    assert.doesNotMatch(JSON.stringify(report), /private-user/)
+    assert.equal(compareSnapshot({ ...options, scope: { resources: [] } }).blocked, false)
   }
 })

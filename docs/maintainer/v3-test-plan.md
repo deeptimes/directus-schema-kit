@@ -7,7 +7,7 @@
 ### 本地矩阵
 
 - 项目：`playground/`
-- Directus 12.8.0 + SQLite，保留 12.7.0 的兼容性对照
+- Node.js 26、Directus 12.8.0 + SQLite，安装[对应版本的条件索引补丁](../user/compatibility.md#sqlite-条件唯一索引兼容补丁)
 - 命令：`pnpm dsk ...`
 - 用途：Schema、资源、Seed、清理和本地安全边界；先 `build`、`validate`、`plan`，再 `apply`。
 - 每轮重建一次性实例。不要在日常开发库上运行清理或破坏性测试。
@@ -29,20 +29,7 @@
 - 场景隔离用 `dsk reset` 或临时项目副本；不要把多套 Directus 运行时提交进仓库。
 - PostgreSQL 使用临时集群及独立 dev、target A、target B 数据库。采集目标时分开 project 目录，不覆盖来源文件。
 
-官方 `@directus/cli` 单独固定版本。Directus 12.8.0 配 12.5.2，12.7.0 对照组配 12.5.1。
-
-### 历史 12.7.0 本地副本示例（未提交）
-
-- `playground/.v3-runtime`：Directus 12.7.0，端口 8056；`pnpm dev:v3` 启动。凭证见该目录 `.env`。
-- `playground/.v3-target`：Directus 12.7.0，端口 8057；`pnpm start` 启动。用于 d6s 跨环境对比。
-- `.v3-runtime` 必须在自身目录执行 `pnpm install`，确保 `@directus/schema` partial index 补丁生效；不要让 target 通过 node_modules symlink 重装，否则补丁可能被替换成未打补丁的包。测试脚本可重新执行 `pnpm install && pnpm bootstrap` 恢复。
-- `playground/.v3-runtime/.settings-test`：settings / folders / translations / roles / policies / access / permissions / preset 的 DSK 测试项目，连接 8056；命令：
-  ```bash
-  node dist/cli.js --cwd playground/.v3-runtime/.settings-test build
-  node dist/cli.js --cwd playground/.v3-runtime/.settings-test validate
-  node dist/cli.js --cwd playground/.v3-runtime/.settings-test resources apply --dry-run
-  node dist/cli.js --cwd playground/.v3-runtime/.settings-test resources apply
-  ```
+官方 `@directus/cli` 固定为 12.5.2。运行时副本须在自身目录安装依赖，确认 SQLite 补丁实际生效。
 
 ### 测试数据
 
@@ -112,6 +99,8 @@
 
 ## 5. 验证结果
 
+下列历史记录按各次验证时的环境保存。当前版本范围以[兼容性](../user/compatibility.md)为准，历史对照组不再纳入 CI。
+
 ### V3.2-3 离线比较与官方 d6s
 
 2026-12-27 使用 Node.js 26.13.1、Directus 12.8.0、PostgreSQL 18.7 和官方 `@directus/cli@12.5.2`，仅操作隔离测试实例。按上表执行 `d6s --no-interactive --json sync pull / diff / push`，保留每轮 JSON 供 SDK 回放。以下数量只描述本轮夹具。
@@ -144,11 +133,13 @@
 
 ### 本轮发布前复验
 
-2026-12-27 重新创建隔离实例。下表按本轮夹具计数，前表的历史数据不累加。没有连接业务库。
+**3.2.1（2026-12-27）** 在 Node.js 26.13.1 和隔离的 Directus 12.8.0 + SQLite 上执行 `pnpm check:release`。353 项测试通过，无跳过。另通过 playground 类型检查、Manifest 新鲜度检查、校验和 Seed 预览。d6s 使用离线夹具回归。下表的 PostgreSQL、跨环境同步与 Studio 记录属于 3.2.0。
+
+3.2.0 于 2026-12-27 重新创建隔离实例。下表按本轮夹具计数，前表的历史数据不累加。没有连接业务库。
 
 | 范围 | 结果 |
 | --- | --- |
-| 自动化 | Node.js 22.23.0 单元测试 279 项通过。Directus 12.7.0 / 12.8.0 两套 SQLite 分别通过全部 291 项，均无跳过。12.8.0 执行 `pnpm check:release` 和 playground typecheck。PostgreSQL 18.7 的完整 provisioning 通过 |
+| 自动化 | 单元测试 279 项通过。Directus 12.7.0 / 12.8.0 两套 SQLite 分别通过全部 291 项，均无跳过。12.8.0 执行 `pnpm check:release` 和 playground typecheck。PostgreSQL 18.7 的完整 provisioning 通过 |
 | 完整 playground | 三套环境均完成 9 个集合、95 个字段、27 条关系的预览与写入，二次计划 131 项 Schema、10 条 Seed 无变化。Core 阻断含 21 条 Permission 的原声明。独立核对其余 14 条配置后共 145 项一致。额外系统字段和关系经补充后 133 项 Schema 一致 |
 | 有许可的对照 | 三套环境各用独立实例确认 `custom_permission_rules_enabled`。原清单创建 34 条、更新 1 条，二次预览 35 条 unchanged。持久化及官方 pull 各 21 条 Permission，SDK 各 166 项一致。收窄已有读权限并新增匿名或角色绑定时，检查、确认认领、预览及实际执行均阻断，登记与绑定不变 |
 | 会员 API | 三套环境访客可见 2 篇、会员 3 篇，均不可见草稿。校验评论和资料的归属及预设值。更改他人评论、伪造作者、修改状态或会员等级均返回 403。会员策略保持 `app_access: false` |
@@ -171,31 +162,30 @@
 - d6s 扩展：版本不匹配返回 `STATE` 并阻断；`--no-schema --roles` 只 pull access 链；`--collections v3_articles,blog_posts --roles` 会警告缺失 group / relation，不静默 push；`--no-folders` 单独使用、`--no-policies` 单独使用会被依赖规则拒绝，组合排除成功；mirror 实际删除测试 folder 后最终收敛。
 - 当时未执行 Data Studio 自定义权限的视觉 / 交互验收。Flows / Dashboards 不在 v3.0 范围。
 
-## 6. 人工验收（历史 12.7.0 示例）
+## 6. 人工验收
 
-- [ ] **Studio 基础**：打开 8056，确认 Directus 12.7.0；检查 blog collection / field / relation、Markdown / Tags / Code / Toggle、文件上传与 folder 选择；有字段条件时检查动态显示。
-- [ ] **Settings**：Settings 页确认 project name、default language、color；在 Studio 改一个未声明的 settings 字段，再运行 `.settings-test resources apply --dry-run`，确认 DSK 不碰该字段、声明字段 unchanged。
+- [ ] **Studio 基础**：打开隔离的开发实例，确认 Directus 12.8.0；检查 blog collection / field / relation、Markdown / Tags / Code / Toggle、文件上传与 folder 选择；有字段条件时检查动态显示。
+- [ ] **Settings**：Settings 页确认 project name、default language、color；在 Studio 改一个未声明的 settings 字段，再运行 `dsk resources apply --dry-run`，确认 DSK 不碰该字段、声明字段 unchanged。
 - [ ] **Folders**：File Library 和 Flows 各有一个 `V3 Shared`，类型分别为 files / flows。重命名或移动后，旧配置按业务键预览为 create。已登记的项目应报告 drift 并阻断创建副本。
 - [ ] **Bookmark**：打开 `v3_articles`，确认 `V3 Preset` tabular 视图的字段和宽度；创建一个 personal bookmark，确认它不会进入 d6s pull。
 - [ ] **Translations**：在 Translation Strings 查看 `v3.hello`；如果字段使用了 `$t:v3.hello`，切换 zh-CN / en-US 检查显示。
 - [ ] **简单权限**：创建用户并分配 `V3 Editor`，确认能读 `v3_articles`、不能写；管理员仍可管理。`V3 Editor Policy` 必须 `app_access: true` 才能登录 Studio；`Blog Member` 这类纯 API 角色保持 `app_access: false`。
-- [ ] **d6s 目标**：打开 8057，确认 schema、settings、folders、translation、V3 Editor role / policy、preset；运行 `d6s sync diff --to target --json` 应为 `changes: false`；非交互 mirror 应被拒绝；在 Studio 改 target role name 后 diff 显示差异，push 恢复 dev 名称。
+- [ ] **d6s 目标**：打开隔离的目标实例，确认 schema、settings、folders、translation、V3 Editor role / policy、preset；运行 `d6s sync diff --to target --json` 应为 `changes: false`；非交互 mirror 应被拒绝；在 Studio 改 target role name 后 diff 显示差异，push 恢复 dev 名称。
 - [ ] **License 自定义权限**：在 `.v3-runtime/.env` 配置 `LICENSE_KEY` 并重启，使用带过滤、字段限制、validation、presets 的项目验证 Studio 实际行为。
-- [ ] **硬保护抽查**：`dsk doctor` 对 8056 应 pass 并显示 `127.0.0.0/8`；临时把 `PUBLIC_URL` 改为 `http://8.8.8.8:8055`，`plan` 应在 HTTP 请求前失败；恢复后正常。
+- [ ] **硬保护抽查**：`dsk doctor` 对本地回环地址应 pass 并显示 `127.0.0.0/8`；临时把 `PUBLIC_URL` 改为 `http://8.8.8.8:8055`，`plan` 应在 HTTP 请求前失败；恢复后正常。
 
-## 7. 待验收清单
+## 7. 验收清单
+
+3.2.x 仅在隔离实例和合成数据上回归已有能力。首次接入生产的基线、审批、数据库专项检查和个人直接授权审计由消费项目负责。范围以 [Roadmap](./roadmap.md) 为准。
 
 - [x] 有 license 的 Directus 12.8.0 实例验证自定义权限过滤、字段限制、validation、presets 和 Studio 实际效果。
-- [x] Directus 12.7.0 和 12.8.0 真实 SQLite 实例的 >100 条 Translation Strings 分页、更新和删除。
+- [x] Directus 12.8.0 真实 SQLite 实例的 >100 条 Translation Strings 分页、更新和删除。
 - [x] Data Studio 浏览器回归覆盖 Markdown / Tags / Code / Toggle、八类关系、文件上传、字段条件、settings、folders、书签和翻译切换。按环境区分的证据见[本轮发布前复验](#本轮发布前复验)。
 - [x] d6s 扩展矩阵覆盖多集合、部分 Schema、mirror 实际删除、版本 / vendor 不一致、incomplete pull、多 target id_map。
 - [x] Personal preset 在真实 d6s pull 中不出现，只作为环境本地资源。
 - [x] 受管登记和 Studio drift 覆盖丢失、改名、身份冲突与 reset 后重建，不自动重命名。
-- [ ] 首次接入实际生产环境的基线与审批由消费项目负责，DSK 测试仅使用隔离实例。
 - [x] 平台默认初始化（v3.1）：settings `custom_css` / `module_bar`、global presets、默认 translations；项目覆盖、幂等、`reset` 后重建。
-- [ ] Flows / Operations / Dashboards / Panels：v3.3 或独立设计，不在 v3.0 / v3.1 / v3.2。
-- [ ] Users / 内容 / 文件数据同步：非目标；需要时独立设计。
-- [x] `@directus/schema` 14.0.2 和 14.0.3 的 SQLite partial index 补丁均已验证。15.x 升级时另行复测。
+- [x] `@directus/schema` 14.0.3 的 SQLite partial index 补丁已验证。15.x 升级时另行复测。
 - [x] `v3` 已合并到 `main`，合并记录见 [Roadmap](./roadmap.md#v30-已交付300)。
 
 ## 8. 建议的记录方式

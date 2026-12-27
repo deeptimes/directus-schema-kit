@@ -20,6 +20,10 @@ export function validateResourceReferences(resources: ResourceDefinitions, allow
         errors.push(`系统资源 ${key}.${field} 只能引用 ${type} 资源`)
       }
     }
+    const user = definition.data?.user
+    if ((definition.type === 'access' || definition.type === 'presets') && object(user) && '$ref' in user) {
+      errors.push(`系统资源 ${key}.user 不能引用非用户资源`)
+    }
     const references = collectMarkers(definition.data)
     for (const reference of references.refs) {
       const dependency = byKey.get(reference)
@@ -112,8 +116,9 @@ export function validatePresets(definitions: ResourceDefinition[]): string[] {
 }
 
 function isReferenceValue(value: unknown, markers = ['$ref', '$env', '$system']): boolean {
-  return typeof value === 'string'
-    || (object(value) && Object.keys(value).length === 1 && markers.some(marker => typeof value[marker] === 'string'))
+  if (typeof value === 'string') return value.trim().length > 0
+  return object(value) && Object.keys(value).length === 1
+    && markers.some(marker => typeof value[marker] === 'string' && value[marker].trim())
 }
 
 export function validatePermissionChain(definitions: Pick<ResourceDefinitions, 'roles' | 'policies' | 'access' | 'permissions'>): string[] {
@@ -204,8 +209,8 @@ export function validatePermissionChain(definitions: Pick<ResourceDefinitions, '
     }
     if (data.policy === null || data.policy === undefined || !isReferenceValue(data.policy)) errors.push(`${source}: permissions.policy 必须是 policy 引用`)
     if (typeof data.collection !== 'string' || !data.collection.trim()) errors.push(`${source}: permissions.collection 必须是非空字符串`)
-    const action = String(data.action)
-    if (!['read', 'create', 'update', 'delete', 'share'].includes(action)) errors.push(`${source}: permissions.action 必须是 read / create / update / delete / share`)
+    const action = data.action
+    if (typeof action !== 'string' || !['read', 'create', 'update', 'delete', 'share'].includes(action)) errors.push(`${source}: permissions.action 必须是 read / create / update / delete / share`)
     for (const property of ['permissions', 'validation', 'presets']) {
       if (data[property] !== undefined && data[property] !== null && (typeof data[property] !== 'object' || Array.isArray(data[property]))) errors.push(`${source}: permissions.${property} 必须是对象或 null`)
     }

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
+import process from 'node:process'
 import { createJiti } from 'jiti'
 import { glob } from 'tinyglobby'
+import { safeErrorMessage } from './redaction.js'
 import { DskError } from './errors.js'
 import { expandRelationBlueprint } from './dsl/expand.js'
 import type { CollectionDefinition, DskConfig, Manifest, ResourceDefinition, ResourceType, SchemaDefinition } from './types.js'
@@ -38,7 +40,11 @@ export async function compileManifest(options: {
     throw new DskError('没有找到 Schema DSL 或 Resource DSL 文件', 'BUILD_ERROR', ['请检查 dsk/config.json 中的 paths 配置'])
   }
 
-  const jiti = createJiti(import.meta.url, { interopDefault: true, moduleCache: false })
+  // DSL 可以直接访问进程环境。阻止常用凭据被误用为字面值，不读取项目 .env 或解析 env()。
+  const names = ['ADMIN_TOKEN', 'ADMIN_PASSWORD', 'DB_PASSWORD', 'SECRET', 'LICENSE_KEY',
+    ...(options.config.env?.allowedVariables ?? []).filter(name => /TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY/.test(name))]
+  const secrets = [...new Set(names.map(name => process.env[name]).filter((value): value is string => !!value))]
+  const jiti = createJiti(import.meta.url, { interopDefault: true, moduleCache: false, fsCache: false })
   const definitions: Array<SchemaDefinition & { source: string }> = []
 
   for (const file of files) {
@@ -46,7 +52,9 @@ export async function compileManifest(options: {
     try {
       exported = await jiti.import(file, { default: true })
     } catch (error) {
-      throw new DskError(`加载 DSL 失败: ${normalizePath(path.relative(options.projectRoot, file))}`, 'BUILD_ERROR', [error instanceof Error ? error.message : String(error)])
+      const message = safeErrorMessage(error)
+      throw new DskError(`加载 DSL 失败: ${normalizePath(path.relative(options.projectRoot, file))}`, 'BUILD_ERROR',
+        secrets.some(value => message.includes(value)) ? [] : [message])
     }
     const relative = normalizePath(path.relative(options.projectRoot, file))
     definitions.push({ ...normalizeDefinitions(exported, relative), source: relative })
@@ -86,7 +94,7 @@ export async function compileManifest(options: {
   }
 
   const relativeFiles = files.map((file) => normalizePath(path.relative(options.projectRoot, file)))
-  return sortDeep({
+  const manifest = sortDeep<Manifest>({
     manifestVersion: 1,
     generator: { name: '@deeptimes/directus-schema-kit', version: options.packageVersion },
     source: { algorithm: 'sha256', digest: calculateSourceDigest(files, options.projectRoot), files: relativeFiles },
@@ -95,6 +103,18 @@ export async function compileManifest(options: {
     relations: relations.map(completeRelation),
     resources,
   })
+  if (secrets.length && hasSecret([manifest.collections, manifest.fields, manifest.relations, manifest.resources], secrets)) {
+    throw new DskError('Manifest 包含已知的环境凭据，请移除明文并检查 DSL', 'BUILD_ERROR')
+  }
+  return manifest
+}
+
+// 短凭据只匹配完整字符串值，避免把常见属性名和任意文本片段当成泄露。
+function hasSecret(value: unknown, secrets: string[]): boolean {
+  if (typeof value === 'string') return secrets.some(secret => value === secret || (secret.length >= 12 && value.includes(secret)))
+  if (!value || typeof value !== 'object') return false
+  return Object.entries(value).some(([key, child]) =>
+    secrets.some(secret => secret.length >= 12 && key.includes(secret)) || hasSecret(child, secrets))
 }
 
 function completeRelation(relation: Manifest['relations'][number]): Manifest['relations'][number] {

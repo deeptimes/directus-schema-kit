@@ -1,10 +1,11 @@
 import { isDeepStrictEqual as equal } from 'node:util'
-import { parseD6sDiff, parseD6sIdMap, sourceUrl, type IdMap } from './d6s.js'
+import { parseD6sDiff, parseD6sIdMap, sourceUrl, supportedCliVersion, supportedSchemaHeader, validSnapshotShape, type IdMap } from './d6s.js'
 import { collectMarkers } from './dsl/references.js'
 import { DskError } from './errors.js'
 import { compareDeclaredSchema, extraSchema, hasClearOnSave } from './plan.js'
+import { isSupportedDirectusVersion } from './project.js'
 import { credentialText, sensitive, sensitiveValue } from './redaction.js'
-import { declarationIdentity, matchSnapshotResources, object, requiresCustomPermissionRules, resourceOrder } from './resource-match.js'
+import { completeIdentity, declarationIdentity, matchSnapshotResources, object, requiresCustomPermissionRules, resourceOrder } from './resource-match.js'
 import { validateManifest } from './validate.js'
 import type {
   CompareSnapshotOptions, ComparisonIssue, ComparisonReport, ComparisonScope, ComparisonSupplements,
@@ -146,19 +147,25 @@ function evidence(options: CompareSnapshotOptions, scope: ResolvedComparisonScop
     const { metadata, resources, schema } = snapshot
     const { coverage } = metadata
     const prefix = snapshot === remote ? '目标' : '来源'
+    if (metadata.directus !== undefined && !isSupportedDirectusVersion(metadata.directus)) {
+      block('UNSUPPORTED_FORMAT', prefix + '快照使用了不支持的 Directus 服务版本')
+    }
+    if (!supportedCliVersion(metadata.cliVersion)) block('UNSUPPORTED_FORMAT', prefix + '快照使用了不支持的 d6s CLI 版本')
+    const requireHeader = snapshot === remote && (expected?.directus !== undefined || expected?.vendor !== undefined)
     for (const issue of snapshot.diagnostics) {
-      if (issue.resource !== 'snapshot' && !required.has(issue.resource)) continue
+      if (issue.resource !== 'snapshot' && !required.has(issue.resource) && !(requireHeader && issue.resource === 'schema')) continue
       diagnostics.push({ ...issue, message: prefix + '：' + issue.message })
       if (issue.blocking) unavailable.add(issue.resource)
+    }
+    if ((scope.schema || requireHeader) && (!supportedSchemaHeader(metadata.directus, metadata.vendor, metadata.snapshotVersion)
+      || !schema || !coverage.schema)) {
+      block('UNSUPPORTED_FORMAT', prefix + '快照无法证明版本或数据库信息', 'schema')
     }
     if (scope.schema) {
       const covered = (name: string) => !coverage.excludeCollections?.includes(name)
         && (coverage.schema === 'all' || (coverage.schema && coverage.schema.includes(name)))
       if (!schema || (scope.schema === 'all' ? coverage.schema !== 'all' || coverage.excludeCollections?.length
         : scope.schema.some((name) => !covered(name)))) block('SCOPE_MISMATCH', prefix + '未覆盖所需 Schema', 'schema')
-      if (![1, 2].includes(metadata.snapshotVersion ?? 0) || !metadata.directus || !metadata.vendor) {
-        block('UNSUPPORTED_FORMAT', prefix + '快照缺少版本或数据库信息', 'schema')
-      }
       if (schema?.collections.some(row => inSchemaScope(scope, row.collection) && row.schema !== null && !object(row.schema))) {
         block('UNSUPPORTED_FORMAT', prefix + '快照无法区分实体表和集合分组', 'schema')
       }
@@ -166,6 +173,10 @@ function evidence(options: CompareSnapshotOptions, scope: ResolvedComparisonScop
     for (const type of scope.resources) {
       if (!coverage.resources.includes(type) || !Array.isArray(resources[type])) block('MISSING_RESOURCE', prefix + '未完整采集必要资源', type)
       else if (type === 'settings' && resources.settings?.length !== 1) block('MISSING_RESOURCE', prefix + ' Settings 必须唯一', type)
+      // 过滤个人授权前须证明 role 为 null，否则可能遗漏作用于整个角色的绑定。
+      else if (type === 'access' && resources.access?.some(row => !completeIdentity('access', row))) {
+        block('INVALID_RECORDS', prefix + ' Access 身份字段未完整读取', type)
+      }
     }
     if (custom && metadata.customPermissionRulesEnabled !== true) block('CUSTOM_RULES_DISABLED', prefix + '缺少自定义权限能力证明', 'permissions')
   }
@@ -422,9 +433,11 @@ function compareResources(report: ComparisonReport, manifest: Manifest, sources:
 
 export function compareSnapshot(options: CompareSnapshotOptions): ComparisonReport {
   if (!options || !options.remote || (options.source !== undefined && !options.source?.snapshot)) invalid('缺少比较快照')
+  const { expected } = options
+  if (expected !== undefined && (!object(expected) || Object.entries(expected).some(([key, value]) =>
+    !['directus', 'vendor', 'projectId'].includes(key) || typeof value !== 'string' || !value.trim()))) invalid('目标实例约束无效')
   for (const snapshot of [options.remote, options.source?.snapshot]) {
-    if (snapshot && (!object(snapshot.resources) || !snapshot.metadata?.coverage
-      || !Array.isArray(snapshot.metadata.coverage.resources) || !Array.isArray(snapshot.diagnostics))) invalid('比较快照格式无效')
+    if (snapshot && !validSnapshotShape(snapshot)) invalid('比较快照格式或外键目标无效')
   }
   let definitions: ReturnType<typeof declarations>
   try {

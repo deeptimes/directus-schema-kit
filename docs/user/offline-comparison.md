@@ -30,7 +30,7 @@ const report = compareSnapshot({
   manifest, remote,
   expected: { directus: '12.8.0', vendor: 'postgres' },
 })
-if (report.reportVersion !== 1 || !report.complete || report.blocked) {
+if (report.reportVersion !== 1 || report.complete !== true || report.blocked !== false) {
   console.error(report.diagnostics, report.issues)
   throw new Error('请核对采集范围和差异')
 }
@@ -40,7 +40,9 @@ if (report.reportVersion !== 1 || !report.complete || report.blocked) {
 
 ## 输入与范围
 
-- `directory` 指向包含 `schema/` 和 `data/` 的 project 目录。按本轮 `pullReport`、两份 `metadata.json`、文件清单、计数和引用交叉校验。重复提供的表名、字段名和外键目标须一致，关系引用的中间表字段必须存在。旧文件不扩大范围。缺报告只能诊断，不能证明本轮已采集。已验证的 CLI 为 12.5.1 和 12.5.2。
+- `directory` 指向包含 `schema/` 和 `data/` 的 project 目录。按本轮 `pullReport`、两份 `metadata.json`、文件清单、计数和引用交叉校验。重复提供的表名、字段名和外键目标须一致，关系引用的中间表字段必须存在。旧文件不扩大范围。缺报告只能诊断，不能证明本轮已采集。
+- Directus 服务端要求 12.x 稳定版，最低 12.8.0。任一端明确给出不受支持的版本时，即使只比较资源也会阻断。纯资源导出若缺少版本，调用方须另行核实实例。
+- 建议传入实际的 `metadata.cliVersion`。官方 CLI 与服务端分别编号。当前使用 CLI 12.5.2，读取器仍识别 12.5.1 的导出格式。任一端提供其他版本时，读取文件和直接比较 JSON 快照都会报告 `UNSUPPORTED_FORMAT`，无法确认一致。
 - `pullReport.source` 与配置清单来源冲突时，整份快照都不可用。官方只提供本轮配置记录总数，报告列出的任一文件无法计数时，所有配置检查都会阻断，纯 Schema 检查仍可继续。能核对总数时，`incomplete` 只影响相应类型及其依赖项。
 - `metadata.projectId` 是调用方独立核实的 Directus 实例标识，与 d6s 的 project 名称不同。可通过 `expected` 指定目标 `projectId`、`directus`（含 patch）和 `vendor`。自定义权限规则要求每份参与比较的快照独立提供 `metadata.customPermissionRulesEnabled: true` 的实测证明。不得根据行数或预览结果猜测许可。
 - 默认检查完整 Schema 和 `folders`、`roles`、`policies`、`access`、`permissions`、`presets`、`translations`，即使本地没有对应声明。Settings 只检查声明的受控属性。忽略内置默认对象和个人 Preset / Access，仍检查 Public 权限、额外授权、共享视图和系统集合的项目扩展。
@@ -59,7 +61,7 @@ if (report.reportVersion !== 1 || !report.complete || report.blocked) {
 
 默认沿完整父链检查角色继承的管理员权限。只有 dev 存在的未声明授权属性会指出来源和字段，即使目标对象缺失也会阻断。实际引用 Public 时，核对两端默认策略、唯一的默认匿名 Access 和官方映射。其他策略上的匿名绑定（`role` 与 `user` 同为 `null`）也需要声明。未声明时，来源端报 `identity-conflict`，目标端报 `remote-only`。显式排除 Access 会跳过绑定检查。
 
-**授权覆盖限制**。仅指定用户的 Access 属于个人授权。若同时指定 `role` 和 `user`，绑定会影响角色成员，SDK 看到这类记录时以 `identity-conflict` 阻断并隐藏用户标识。实测官方 12.5.1 和 12.5.2 的常规 `--roles` 导出均可能忽略它，且不标记 incomplete。发布方需独立核实两端 Access 清单，不能凭导出一致推断所有用户的实际权限一致。
+**授权覆盖限制**。仅指定用户且明确 `role: null` 的 Access 属于个人授权。缺少 `role` 时无法排除角色授权，检查范围包含 Access 时阻断。若同时指定 `role` 和 `user`，绑定会影响角色成员，SDK 看到这类记录时以 `identity-conflict` 阻断并隐藏用户标识。实测官方 12.5.1 和 12.5.2 的常规 `--roles` 导出均可能忽略它，且不标记 incomplete。发布方需独立核实两端 Access 清单，不能凭导出一致推断所有用户的实际权限一致。
 
 项目原生步骤维护的对象或属性通过 `supplements` 传入。支持 `collections`、`fields`、`relations`、`resources`，按原身份合并并重新校验。只能补充缺失的属性或重复相同值，不能覆盖已有声明或深层拼接已声明的 JSON。已有资源的删除意图和业务键保持不变，包括省略的默认值。例如不能给同一 DSL key 的全局 Preset 补入 `user` 或 `role`。
 
@@ -92,6 +94,17 @@ const checked = compareSnapshot({ manifest, remote, supplements })
 ```
 
 ## 如何读报告
+
+先核对调用是否成功、报告版本和实际范围，再按下表判定。仅第一种结果可作为所选范围一致的证据。
+
+| 结果 | 判定 |
+| --- | --- |
+| 已确认一致 | 有效 V1 报告，`complete === true` 且 `blocked === false` |
+| 已确认存在差异 | 检查完整且 `blocked === true`，按 `issues` 处理差异 |
+| 证据不足 | `complete === false`。即使已有部分确定的差异，也不能断言其余对象一致 |
+| 输入错误或执行失败 | 采集命令失败、SDK 抛错或未取得可识别的有效报告。检查输入和错误后重试 |
+
+文件错误也可能由读取器记录为阻断诊断。必须把快照传给 `compareSnapshot()` 核对所选范围，不能仅判断读取是否返回对象或差异数是否为零。发布决策、备份、回滚和人工处理由消费项目负责。
 
 | 字段 | 含义 |
 | --- | --- |

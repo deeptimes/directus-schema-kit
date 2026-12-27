@@ -7,7 +7,7 @@ import { DskError } from './errors.js'
 import { ensureManagedStateIgnored } from './init.js'
 import {
   anonymousAccess, authorizationFields, builtin, completeIdentity, declarationIdentity, extraKey, identityFields, isResourceId, links, object, personal,
-  pendingResourceId, reviewAuthorization, reviewPublicAccess, reviewPublicPolicy, roleChain, usesPublicPolicy,
+  pendingResourceId, reviewAuthorization, reviewPublicAccess, reviewPublicPolicy, roleChain,
 } from './resource-match.js'
 import type { ResourceDefinition, ResourceType } from './types.js'
 
@@ -63,9 +63,37 @@ function checkDeletion(match: ResourceMatch, current: Snapshot, matches: Resourc
   }
 }
 
-// 按实际写入顺序核对新增的继承权限。即使后续 PATCH 失败，当前一步也不能给未声明的子角色提权。
-function checkPlannedInheritance(matches: ResourceMatch[], current: Snapshot, block: (match: ResourceMatch, reason: string, unknown?: boolean) => void) {
+// Role 先于 Policy、Access 和 Permission 写入，删除最后执行。任一步失败时都不能留下临时扩大的权限。
+export function checkPlannedAuthorization(matches: ResourceMatch[], current: Snapshot, managed: boolean) {
+  const block = (match: ResourceMatch, reason: string, unknown = false) => {
+    if (match.conflict || match.unavailable) return
+    if (!managed) match.conflict = reason
+    else {
+      match.review = reason
+      if (unknown) match.unavailable = true
+    }
+  }
+  const changingPermissions = new Set(matches.filter(({ definition, found, changed }) =>
+    definition.type === 'permissions' && found && (definition.delete || changed.length)).map(entry => entry.found!.policy))
+  const revokedAccess = new Set(matches.filter(entry => entry.definition.type === 'access' && entry.definition.delete && entry.found)
+    .map(entry => entry.found!))
+  const revokingPolicies = new Set([...revokedAccess].map(row => row.policy))
+  const changingPolicies = new Set<unknown>()
   const retained = matches.filter(entry => !entry.definition.delete && !entry.unavailable)
+  for (const match of retained) {
+    const { definition: { type }, found, resolved, changed } = match
+    if (type === 'access' && !found && changingPermissions.has(resolved.policy)) {
+      block(match, '请先单独修改或删除该策略已有的 Permission，再新增 Access')
+    }
+    if (type === 'policies' && found && changed.some(field => authorizationFields.policies!.includes(field))) {
+      changingPolicies.add(found.id)
+    }
+    if ((type === 'permissions' && changed.length && revokingPolicies.has(resolved.policy))
+      || (type === 'policies' && found && revokingPolicies.has(found.id) && changingPolicies.has(found.id))) {
+      block(match, '请先单独撤销 Access，再变更该策略的授权')
+    }
+  }
+  if (!managed && !changingPermissions.size && !changingPolicies.size && !revokedAccess.size) return
   const byId = (type: ResourceType) => new Map<unknown, ResourceMatch>(retained.filter(entry => entry.definition.type === type)
     .map(entry => [entry.found?.id ?? pendingResourceId(type + '.' + entry.definition.key), entry]))
   const parents = byId('roles')
@@ -76,13 +104,18 @@ function checkPlannedInheritance(matches: ResourceMatch[], current: Snapshot, bl
   function inspect(cause: ResourceMatch, grant: Row, moved?: Id) {
     if (!isResourceId(grant.role)) return
     const rule = policies.get(grant.policy)
+    if (moved !== undefined && (changingPermissions.has(grant.policy) || revokedAccess.has(grant) || changingPolicies.has(grant.policy))) {
+      return block(cause, '请先完成父级角色的 Access、Policy 或 Permission 变更，再调整继承')
+    }
+    if (!managed) return
     const [policy, duplicate] = current.policies.filter(row => row.id === grant.policy)
     // 角色写入时策略仍是原值，新增绑定时策略已经写入。
     const admin = moved !== undefined ? policy?.admin_access : rule?.resolved.admin_access ?? policy?.admin_access
     if (admin === false && !duplicate) return
     for (const role of roles) {
       if (role.id === grant.role) continue
-      const { path } = roleChain(role.id, roles)
+      const { path, problem } = roleChain(role.id, roles)
+      if (problem) return block(cause, problem, true)
       if (!path.has(grant.role) || (moved !== undefined && !path.has(moved))) continue
       if (duplicate || (typeof admin !== 'boolean' && (!rule || rule.found))) {
         return block(cause, '未完整读取父级角色的授权策略', true)
@@ -113,6 +146,7 @@ function checkPlannedInheritance(matches: ResourceMatch[], current: Snapshot, bl
       if (isResourceId(grant.role) && after.path.has(grant.role) && !before.path.has(grant.role)) inspect(match, grant, id)
     }
   }
+  if (!managed) return
   for (const [id, match] of policies) {
     if (match.resolved.admin_access !== true || !match.changed.includes('admin_access')) continue
     for (const grant of current.access) if (grant.policy === id) inspect(match, grant)
@@ -155,7 +189,6 @@ export class ManagedResources {
   private readonly state: State
   // 只读诊断记录无法采集的端点，以及按依赖顺序受影响的 type.key。
   readonly unavailable = new Set<string>()
-  private readonly identities = new Set<string>()
   private readonly checked = new Set<Row>()
   private readonly directory: string
   private readonly confirm: boolean
@@ -174,8 +207,7 @@ export class ManagedResources {
   cannotInspect(definition: ResourceDefinition): boolean {
     const { type, data } = definition
     if (this.unavailable.has(type)) return true
-    if (this.unavailable.has('access') && (type === 'roles' || usesPublicPolicy(definition)
-      || (type === 'policies' && data.admin_access === true))) return true
+    if (this.unavailable.has('access') && ['roles', 'policies', 'permissions'].includes(type)) return true
     if (type === 'policies' && data.admin_access === true && this.unavailable.has('roles')) return true
     if (type === 'roles' && this.unavailable.has('policies')) return true
     if (Object.entries(links[type] ?? {}).some(([field, target]) => data[field] != null && this.unavailable.has(target))) return true
@@ -220,13 +252,6 @@ export class ManagedResources {
       // 已核对身份的待撤销绑定仍在实例中，直到 DELETE 成功才移除。
       if (match.found && !match.conflict && (item.type === 'access' || item.type === 'policies')) this.checked.add(match.found)
     }
-    checkPlannedInheritance(matches, current, (match, reason, unknown) => {
-      if (match.conflict) return
-      const item = items.find((entry) => entry.match === match)!.item
-      item.status = unknown ? 'unknown' : 'review'
-      item.reason = reason
-      match.conflict = item.status + '：' + reason
-    })
     this.resources.push(...extras)
   }
 
@@ -240,7 +265,7 @@ export class ManagedResources {
     }
     if (match.unavailable) {
       const missingPublic = this.unavailable.has('$system.policies.public') && collectMarkers(definition.data).systems.length
-      return block('unknown', missingPublic ? '无法唯一解析系统资源 policies.public' : '资源或依赖未完整读取，无法核对')
+      return block('unknown', match.review ?? (missingPublic ? '无法唯一解析系统资源 policies.public' : '资源或依赖未完整读取，无法核对'))
     }
     if (match.conflict) return block('ambiguous', match.conflict)
     if (match.review) return block('review', match.review)
@@ -291,18 +316,10 @@ export class ManagedResources {
       const isPublic = linkedPolicy.name === '$t:public_label'
       if (current.access.some(row => anonymousAccess(row) && (isPublic ? row.policy !== linkedPolicy.id : row.policy === linkedPolicy.id)
         && !matches.some(entry => entry.found === row))) return block('review', '存在未声明的匿名 Access，请先核对或解除绑定')
-      if (changed.length && (type === 'permissions' || changed.some(field => authorizationFields[type]?.includes(field)))
-        && matches.some(entry => entry.definition.type === 'access' && entry.definition.delete && entry.found
-          && anonymousAccess(entry.found) && entry.found.policy === linkedPolicy.id)) {
-        return block('review', '请先单独撤销匿名 Access，再变更该策略的授权')
-      }
     }
     if (!completeIdentity(type, wanted) || current[type].some((row) => !personal(type, row) && (!isResourceId(row.id) || !completeIdentity(type, row)))) {
       return block('unknown', '缺少完整的资源身份字段')
     }
-    const signature = JSON.stringify([type, wanted])
-    if (this.identities.has(signature)) return block('ambiguous', '多个声明使用同一业务键')
-    this.identities.add(signature)
     const entries = this.state.resources[type] ?? {}
     const previous = Object.hasOwn(entries, key) ? entries[key] : undefined
     const registered = previous && current[type].find((row) => row.id === previous.id)

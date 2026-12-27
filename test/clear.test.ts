@@ -78,9 +78,33 @@ test('交互授权基于已生成计划执行，拒绝授权时零删除', async
 })
 
 test('系统集合无条件拒绝', () => {
+  for (const collection of ['directus_users', 'Directus_users']) {
+    const { manifest, state } = fixture()
+    manifest.collections.push({ collection, meta: {}, schema: {}, fields: [], source: 'dsk/schemas/content.ts' })
+    assert.throws(() => createClearPlan(manifest, state), /禁止清理系统集合/)
+  }
+})
+
+test('clear 只接受布尔确认，授权回调拿到的副本不能改写删除目标', async () => {
   const { manifest, state } = fixture()
-  manifest.collections.push({ collection: 'directus_users', meta: {}, schema: {}, fields: [], source: 'dsk/schemas/content.ts' })
-  assert.throws(() => createClearPlan(manifest, state), /禁止清理系统集合/)
+  const invalid = 'false' as unknown as boolean
+  for (const options of [{ confirm: invalid }, { authorize: async () => invalid }, { enabled: invalid, confirm: true }]) {
+    const writer = new MemoryClear()
+    const result = await executeClear({ manifest, state, writer, ...options })
+    assert.equal(result.dryRun, true)
+    assert.deepEqual(writer.calls, [])
+  }
+  const writer = new MemoryClear()
+  const result = await executeClear({
+    manifest, state, writer,
+    authorize: async (operations) => {
+      operations[1]!.resource = 'directus_users'
+      return true
+    },
+  })
+  assert.equal(result.status, 'success')
+  assert.deepEqual(result.completed, createClearPlan(manifest, state))
+  assert.ok(!writer.calls.includes('collection:directus_users'))
 })
 
 test('不删除 Directus 系统集合上的反向关系字段', () => {
@@ -90,10 +114,31 @@ test('不删除 Directus 系统集合上的反向关系字段', () => {
   assert.equal(createClearPlan(manifest, state).some((item) => item.resource === 'directus_users.child'), false)
 })
 
+test('clear 脱敏失败信息，保留其他操作的执行结果', async () => {
+  const { manifest, state } = fixture()
+  const writer = new MemoryClear()
+  writer.deleteField = async () => { throw new Error('Authorization: Bearer fixture-secret') }
+  const result = await executeClear({ manifest, state, writer, confirm: true })
+  assert.equal(result.status, 'failed')
+  assert.equal(result.failures.length, 1)
+  assert.equal(result.completed.length, 3)
+  assert.doesNotMatch(JSON.stringify(result), /fixture-secret/)
+})
+
 test('循环关系仍生成每个集合一次', () => {
   const relations: DirectusState['relations'] = [
     { collection: 'a', field: 'b_id', related_collection: 'b' },
     { collection: 'b', field: 'a_id', related_collection: 'a' },
   ]
   assert.deepEqual(new Set(deleteOrder(['a', 'b'], relations)), new Set(['a', 'b']))
+})
+
+test('clear 预览明确列出未声明集合指向目标的字段，并保留外部集合', async () => {
+  const { manifest, state } = fixture()
+  state.relations.push({ collection: 'outside', field: 'parent', related_collection: 'parents' })
+  const writer = new MemoryClear()
+  const result = await executeClear({ manifest, state, writer })
+  assert.ok(result.operations.some(item => item.resourceType === 'field' && item.resource === 'outside.parent'))
+  assert.ok(!result.operations.some(item => item.resource === 'outside'))
+  assert.deepEqual(writer.calls, [])
 })

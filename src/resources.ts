@@ -1,11 +1,11 @@
 import { isDeepStrictEqual } from 'node:util'
 import { collectMarkers } from './dsl/references.js'
 import { systemEndpoints } from './directus.js'
-import { containsCredential, sensitiveValue } from './redaction.js'
-import type { ManagedResources, ResourceMatch } from './managed-resources.js'
+import { containsCredential, credentialText, sensitiveValue } from './redaction.js'
+import { checkPlannedAuthorization, type ManagedResources, type ResourceMatch } from './managed-resources.js'
 import {
-  findByIdentity, isResourceId, object, orderedDefinitions, requiresCustomPermissionRules, resolveResourceData, resolveSystemReferences, resourceOrder,
-  mixedAccess, mixedAccessReason, pendingResourceId,
+  completeIdentity, declarationIdentity, findByIdentity, isResourceId, object, orderedDefinitions, requiresCustomPermissionRules,
+  resolveResourceData, resolveSystemReferences, resourceOrder, mixedAccess, mixedAccessReason, pendingResourceId,
 } from './resource-match.js'
 import { validateFolders, validatePermissionChain, validatePresets, validateResourceReferences, validateSettings, validateTranslations } from './resource-validation.js'
 import { DskError } from './errors.js'
@@ -75,7 +75,11 @@ export async function runResourceSync(options: SyncOptions, managed?: ManagedRes
   }
   const idByRef = new Map<string, string | number>()
   const systemIds = resolveSystemReferences(options.definitions, current, managed?.unavailable)
-  const equal = managed ? isDeepStrictEqual : same
+  const checkGrants = managed !== undefined || ordered.some(item => ['roles', 'policies', 'access', 'permissions'].includes(item.type))
+  const incomplete = (['access', 'permissions'] as const).filter(type =>
+    checkGrants && current[type].some(row => !isResourceId(row.id) || !completeIdentity(type, row)))
+  for (const type of incomplete) managed?.unavailable.add(type)
+  const identities = new Set<string>()
   const matches = ordered.map((definition): ResourceMatch => {
     const { type, key } = definition
     if (managed?.unavailable.size && managed.cannotInspect(definition)) {
@@ -86,21 +90,24 @@ export async function runResourceSync(options: SyncOptions, managed?: ManagedRes
     const rows = findByIdentity(type, resolved, current[type], !managed)
     const found = rows.length === 1 ? rows[0] : undefined
     if (isResourceId(found?.id)) idByRef.set(`${type}.${key}`, found.id)
-    const changed = Object.keys(resolved).filter((field) => !found || !equal(found[field], resolved[field]))
-    return { definition, resolved, found, changed, ...(rows.length > 1 ? { conflict: '稳定业务键匹配到多条记录' } : {}) }
+    const changed = Object.keys(resolved).filter((field) => !found || !isDeepStrictEqual(found[field], resolved[field]))
+    const match: ResourceMatch = { definition, resolved, found, changed }
+    // ref()、systemRef() 与字面 ID 在解析后可能指向同一记录。
+    const signature = JSON.stringify([type, declarationIdentity(type, resolved)])
+    if (rows.length > 1) match.conflict = '稳定业务键匹配到多条记录'
+    else if (identities.has(signature)) match.conflict = '多个声明使用同一业务键'
+    identities.add(signature)
+    return match
   })
-  // Access 早于 Permission 写入。先完成旧规则的变更，避免新绑定在中断时保留旧权限。
-  const changing = new Set(matches.filter(({ definition, found, changed }) =>
-    definition.type === 'permissions' && found && (definition.delete || changed.length)).map(entry => entry.found!.policy))
-  for (const match of matches) {
-    if (match.definition.type === 'access' && !match.definition.delete && !match.found && changing.has(match.resolved.policy)) {
-      match.review = '请先单独修改或删除该策略已有的 Permission，再新增 Access'
-      if (!managed) match.conflict = match.review
-    }
-  }
+  checkPlannedAuthorization(matches, current, !!managed)
   await checkReferences(matches, options.reader, managed)
   managed?.inspect(matches, current)
   const operations: ResourceSyncOperation[] = []
+  for (const type of incomplete) {
+    const reason = (type === 'access' ? 'Access' : 'Permission') + ' 身份字段未完整读取，无法核对授权范围'
+    managed?.resources.push({ type, key: 'incomplete', status: 'unknown', reason })
+    operations.push({ type, key: 'incomplete', action: 'conflict', dangerous: false, reason })
+  }
   if (managed && current.access.some(mixedAccess)) {
     managed.resources.push({ type: 'access', key: 'mixed', status: 'review', reason: mixedAccessReason })
     operations.push({ type: 'access', key: 'mixed', action: 'conflict', dangerous: true, reason: mixedAccessReason })
@@ -159,7 +166,7 @@ export async function runResourceSync(options: SyncOptions, managed?: ManagedRes
   }
   operations.splice(0, operations.length, ...operations.filter((item) => item.action !== 'delete'), ...deletes)
 
-  if (managed?.mismatch || operations.some((item) => item.action === 'conflict') || operations.some((item) => item.action === 'delete') && !options.confirmDestructive) {
+  if (managed?.mismatch || operations.some((item) => item.action === 'conflict') || operations.some((item) => item.action === 'delete') && options.confirmDestructive !== true) {
     return { resourceSyncVersion: 1, dryRun, status: 'blocked', operations, completed: [] }
   }
   if (dryRun) return { resourceSyncVersion: 1, dryRun: true, status: 'success', operations, completed: [] }
@@ -197,7 +204,7 @@ export async function runResourceSync(options: SyncOptions, managed?: ManagedRes
     } catch (error) {
       return {
         resourceSyncVersion: 1, dryRun: false, status: 'failed', operations, completed,
-        failure: { type: operation.type, key: operation.key, message: completed.includes(operation) ? '实例已变更，但登记保存失败，请重新核对并认领' : formatError(error) },
+        failure: { type: operation.type, key: operation.key, message: completed.includes(operation) ? '实例已变更，但登记保存失败，请重新核对并认领' : formatError(error, definition.data) },
         notExecuted: operations.slice(operations.indexOf(operation) + 1).filter((item) => item.action !== 'unchanged'),
       }
     }
@@ -291,11 +298,11 @@ async function checkReferences(matches: ResourceMatch[], reader: ResourceReader,
   }
 }
 
-function same(left: unknown, right: unknown): boolean {
-  return JSON.stringify(left) === JSON.stringify(right)
-}
-
-function formatError(error: unknown): string {
-  if (error instanceof DskError) return [error.message, ...error.details].join(': ')
-  return error instanceof Error ? error.message : String(error)
+function formatError(error: unknown, data: Record<string, unknown>): string {
+  // 服务端可能回显截断或转义后的字段值，不能只替换完整的原字符串。
+  if (collectMarkers(data).env.length || containsCredential(data)) {
+    return '资源写入未确认，错误详情已脱敏，请重新读取实例并核对结果'
+  }
+  const message = error instanceof DskError ? [error.message, ...error.details].join(': ') : error instanceof Error ? error.message : String(error)
+  return credentialText(message) ? '[REDACTED]' : message
 }

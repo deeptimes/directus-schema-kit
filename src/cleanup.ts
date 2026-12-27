@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { deleteOrder } from './clear.js'
-import { roleChain } from './resource-match.js'
+import { DskError } from './errors.js'
+import { safeErrorMessage } from './redaction.js'
+import { completeIdentity, isResourceId as isId, roleChain } from './resource-match.js'
 import { matchResourceDefinitions, orderHierarchy } from './resources.js'
 import type { DirectusState, Manifest, ResourceType } from './types.js'
 
@@ -59,10 +62,11 @@ interface PlanOptions {
 
 export function createCleanupPlan(options: PlanOptions): CleanupPlan {
   const { mode, manifest, snapshot } = options
+  if (mode !== 'data' && mode !== 'full') throw new DskError('清理 mode 必须显式指定为 data 或 full', 'VALIDATION_ERROR')
   const blockers: string[] = []
   const operations: CleanupOperation[] = []
   const protectedRows: CleanupPlan['protected'] = []
-  const custom = snapshot.state.collections.filter((row) => !row.collection.startsWith('directus_'))
+  const custom = snapshot.state.collections.filter((row) => !/^directus_/i.test(row.collection))
   const targets = new Set(custom.map((row) => row.collection))
   const declared = new Set(manifest.collections.map((row) => row.collection))
   const origin = (collection: string): CleanupOperation['origin'] => declared.has(collection) ? 'declared' : 'undeclared'
@@ -71,10 +75,14 @@ export function createCleanupPlan(options: PlanOptions): CleanupPlan {
   const retainedPolicies = new Set<Id>()
   const retainedAccess = new Set<Id>()
   const { users, roles, policies, access } = snapshot.resources
+  for (const [endpoint, rows] of Object.entries(snapshot.resources)) {
+    if (new Set(rows.map((row) => String(row.id))).size !== rows.length) blockers.push(`${endpoint} 返回了重复主键`)
+  }
+  if (access.some((row) => !completeIdentity('access', row))) blockers.push('Access 授权身份未完整读取')
   for (const userId of retainedUsers) {
     const user = users.find((row) => row.id === userId)
     if (!user || user.status !== 'active') blockers.push(`保留的管理员 ${userId} 不存在或未激活`)
-    const { path: visited, problem } = roleChain(user?.role ?? null, roles)
+    const { path: visited, problem } = roleChain(user?.role, roles)
     if (problem) blockers.push('管理员' + problem)
     for (const role of visited.keys()) retainedRoles.add(role)
     const grants = access.filter((row) => row.user === userId || (isId(row.role) && visited.has(row.role)))
@@ -93,7 +101,7 @@ export function createCleanupPlan(options: PlanOptions): CleanupPlan {
   else {
     retainedPolicies.add(publicPolicies[0].id)
     for (const grant of access) {
-      if (grant.role == null && grant.user == null && grant.policy === publicPolicies[0].id && isId(grant.id)) retainedAccess.add(grant.id)
+      if (grant.role === null && grant.user === null && grant.policy === publicPolicies[0].id && isId(grant.id)) retainedAccess.add(grant.id)
     }
   }
   protectedRows.push({ resource: 'settings', id: 'singleton' })
@@ -112,7 +120,7 @@ export function createCleanupPlan(options: PlanOptions): CleanupPlan {
   } else {
     let matched: Map<string, Set<Id>> = new Map()
     try { matched = matchResourceDefinitions(manifest.resources, snapshot.resources, options.environment ?? {}) }
-    catch (error) { blockers.push(error instanceof Error ? error.message : String(error)) }
+    catch (error) { blockers.push(safeErrorMessage(error)) }
     const keep = (endpoint: CleanupEndpoint, row: Row): boolean => {
       const id = row.id
       if (!isId(id)) { blockers.push(`${endpoint} 返回了无效主键`); return true }
@@ -120,7 +128,16 @@ export function createCleanupPlan(options: PlanOptions): CleanupPlan {
       if (endpoint === 'roles') return retainedRoles.has(id)
       if (endpoint === 'policies') return retainedPolicies.has(id)
       if (endpoint === 'access') return retainedAccess.has(id)
-      if (endpoint === 'permissions' && isId(row.policy) && retainedPolicies.has(row.policy) && !targets.has(String(row.collection))) return true
+      if (endpoint === 'permissions') {
+        if (!completeIdentity(endpoint, row) || !isId(row.policy) || typeof row.collection !== 'string') {
+          blockers.push('Permission 授权身份未完整读取')
+          return true
+        }
+        if (retainedPolicies.has(row.policy) && !targets.has(row.collection)) {
+          protectedRows.push({ resource: endpoint, id })
+          return true
+        }
+      }
       return false
     }
     // 按依赖拆除；保留的账号和授权记录不发送 PATCH 或 DELETE。
@@ -165,7 +182,7 @@ export function createCleanupPlan(options: PlanOptions): CleanupPlan {
       }
     }
     for (const relation of snapshot.state.relations) {
-      if (relation.collection.startsWith('directus_') && (targets.has(relation.related_collection ?? '') || (asRow(relation.meta).one_allowed_collections as string[] | undefined)?.some((name) => targets.has(name)))) blockers.push(`保留系统结构 ${relation.collection}.${relation.field} 引用待删集合 ${relation.related_collection}`)
+      if (/^directus_/i.test(relation.collection) && (targets.has(relation.related_collection ?? '') || (asRow(relation.meta).one_allowed_collections as string[] | undefined)?.some((name) => targets.has(name)))) blockers.push(`保留系统结构 ${relation.collection}.${relation.field} 引用待删集合 ${relation.related_collection}`)
     }
   }
   checkRetainedReferences(snapshot, operations, blockers)
@@ -183,15 +200,16 @@ export async function executeCleanup(options: Omit<PlanOptions, 'snapshot'> & {
   const before = await options.readSnapshot()
   const plan = createCleanupPlan({ ...options, snapshot: before })
   const result: CleanupResult = { ...plan, dryRun: true, status: 'planned', completed: [], verified: false }
-  if (options.enabled === false) result.blockers.push('项目配置已禁用清理')
+  if (options.enabled !== undefined && options.enabled !== true) result.blockers.push('项目配置已禁用清理')
   if (result.blockers.length) return { ...result, status: 'blocked' }
   if (options.dryRun) return result
   if (options.authorize) {
-    if (!await options.authorize(structuredClone(plan))) return { ...result, reason: '用户取消，未执行删除' }
-  } else if (!options.confirm) return result
+    if (await options.authorize(structuredClone(plan)) !== true) return { ...result, reason: '用户取消，未执行删除' }
+  } else if (options.confirm !== true) return result
   const fresh = await options.readSnapshot()
   const freshPlan = createCleanupPlan({ ...options, snapshot: fresh })
-  if (freshPlan.digest !== plan.digest || freshPlan.blockers.length) return { ...result, status: 'blocked', blockers: [...freshPlan.blockers, '实例在计划生成后发生变化，请重新预览并确认'] }
+  if (!isDeepStrictEqual(freshPlan, plan)) return { ...result, status: 'blocked', blockers: [...freshPlan.blockers, '实例或清理范围在计划生成后发生变化，请重新预览并确认'] }
+  const protectedBefore = protectedFingerprint(fresh, freshPlan)
   result.dryRun = false
   for (const operation of plan.operations) {
     try {
@@ -204,55 +222,72 @@ export async function executeCleanup(options: Omit<PlanOptions, 'snapshot'> & {
       }
       result.completed.push(operation)
     } catch (error) {
-      return { ...result, status: 'failed', failure: { operation, message: error instanceof Error ? error.message : String(error) } }
+      return { ...result, status: 'failed', failure: { operation, message: safeErrorMessage(error) } }
     }
   }
   try {
     const after = await options.readSnapshot()
     const afterPlan = createCleanupPlan({ ...options, snapshot: after })
-    const protectionChanged = plan.protected.some(({ resource, id }) => resource === 'settings'
-      ? fingerprint(before.settings) !== fingerprint(after.settings)
-      : fingerprint(before.resources[resource as CleanupEndpoint].find((row) => row.id === id)) !== fingerprint(after.resources[resource as CleanupEndpoint].find((row) => row.id === id)))
-    const dataConfigurationChanged = options.mode === 'data' && (fingerprint(before.state) !== fingerprint(after.state) || fingerprint(before.resources) !== fingerprint(after.resources))
-    if (protectionChanged || dataConfigurationChanged || afterPlan.blockers.length || afterPlan.operations.length) {
+    if (protectedBefore !== protectedFingerprint(after, afterPlan) || afterPlan.blockers.length || afterPlan.operations.length) {
       return { ...result, status: 'failed', failure: { message: '清理后验证失败：保留配置或管理员授权变化，或仍有待清理项；请检查实例后重新预览' } }
     }
     return { ...result, status: 'success', verified: true }
   } catch (error) {
-    return { ...result, status: 'failed', failure: { message: `清理后验证失败: ${error instanceof Error ? error.message : String(error)}` } }
+    return { ...result, status: 'failed', failure: { message: `清理后验证失败: ${safeErrorMessage(error)}` } }
   }
+}
+
+// 写入前固化保留项，SDK 调用方即使复用可变快照也不能掩盖授权或配置变化。
+function protectedFingerprint(snapshot: CleanupSnapshot, plan: CleanupPlan): string {
+  const { settings, state, resources } = snapshot
+  if (plan.mode === 'data') return fingerprint({ settings, state, resources })
+  const retained = new Set(plan.protected.map(({ resource, id }) => referenceKey(resource, id)))
+  const records = Object.entries(resources).flatMap(([type, rows]) => rows
+    .filter((row) => retained.has(referenceKey(type, row.id)))
+    .map((row) => [referenceKey(type, row.id), row]))
+  return fingerprint({ settings, resources: Object.fromEntries(records) })
+}
+
+// Directus M2A 用字符串存储项目主键，目标集合也可能返回整数。
+function referenceKey(collection: string, id: unknown): string {
+  return JSON.stringify([collection, String(id)])
 }
 
 function planDataDeletion(snapshot: CleanupSnapshot, targets: Set<string>, origin: (name: string) => CleanupOperation['origin'], operations: CleanupOperation[], blockers: string[]): void {
   const nodes = new Map<string, CleanupOperation>()
   const dependencies = new Map<string, Set<string>>()
-  const key = (collection: string, id: unknown): string => JSON.stringify([collection, id])
   for (const collection of [...targets].sort()) {
     const pk = primaryKey(snapshot.state, collection)
     for (const row of snapshot.items[collection] ?? []) {
       const id = pk ? row[pk] : undefined
       if (!isId(id)) { blockers.push(`无法识别记录主键: ${collection}`); continue }
-      const node = key(collection, id)
+      const node = referenceKey(collection, id)
+      if (nodes.has(node)) { blockers.push(`记录主键重复: ${collection}`); continue }
       nodes.set(node, { kind: 'item', resource: collection, id, origin: origin(collection) })
       dependencies.set(node, new Set())
     }
   }
   for (const relation of snapshot.state.relations) {
-    if (!targets.has(relation.collection)) continue
+    if (!targets.has(relation.collection) || (relation.related_collection && !targets.has(relation.related_collection))) continue
     const pk = primaryKey(snapshot.state, relation.collection)
     const field = snapshot.state.fields.find((row) => row.collection === relation.collection && row.field === relation.field)
     const nullable = asRow(field?.schema).is_nullable === true
     const foreignColumn = asRow(relation.schema).foreign_key_column
-    if (relation.related_collection && targets.has(relation.related_collection) && foreignColumn && foreignColumn !== primaryKey(snapshot.state, relation.related_collection)) {
+    if (relation.related_collection && foreignColumn && foreignColumn !== primaryKey(snapshot.state, relation.related_collection)) {
       blockers.push(`无法安全规划非主键外键: ${relation.collection}.${relation.field}`)
       continue
     }
     for (const row of snapshot.items[relation.collection] ?? []) {
+      if (row[relation.field] === null || !pk) continue
       const discriminator = asRow(relation.meta).one_collection_field
       const related = relation.related_collection ?? (typeof discriminator === 'string' && typeof row[discriminator] === 'string' ? row[discriminator] as string : null)
-      if (!related || !targets.has(related) || !pk || row[relation.field] == null) continue
-      const source = key(relation.collection, row[pk])
-      const target = key(related, row[relation.field])
+      if (!related || !isId(row[relation.field])) {
+        blockers.push(`无法完整读取业务引用: ${relation.collection}.${relation.field}`)
+        continue
+      }
+      if (!targets.has(related)) continue
+      const source = referenceKey(relation.collection, row[pk])
+      const target = referenceKey(related, row[relation.field])
       if (!nodes.has(target) || source === target) continue
       if (nullable) operations.push({ kind: 'detach', resource: relation.collection, id: row[pk] as Id, field: relation.field, origin: origin(relation.collection) })
       else dependencies.get(target)?.add(source)
@@ -273,21 +308,24 @@ function planDataDeletion(snapshot: CleanupSnapshot, targets: Set<string>, origi
 }
 
 function checkRetainedReferences(snapshot: CleanupSnapshot, operations: CleanupOperation[], blockers: string[]): void {
-  const deleted = new Set(operations.filter((op) => op.kind === 'resource').map((op) => JSON.stringify([`directus_${op.resource}`, op.id])))
+  const deleted = new Set(operations.filter((op) => op.kind === 'resource').map((op) => referenceKey(`directus_${op.resource}`, op.id)))
   const removedCollections = new Set(operations.filter((op) => op.kind === 'collection').map((op) => op.resource))
-  const deletedItems = new Set(operations.filter((op) => op.kind === 'item').map((op) => JSON.stringify([op.resource, op.id])))
+  const deletedItems = new Set(operations.filter((op) => op.kind === 'item').map((op) => referenceKey(op.resource, op.id)))
   for (const reference of snapshot.references) {
-    if (removedCollections.has(reference.collection) || deleted.has(JSON.stringify([reference.collection, reference.id]))) continue
-    if (deleted.has(JSON.stringify([reference.relatedCollection, reference.value])) || deletedItems.has(JSON.stringify([reference.relatedCollection, reference.value]))) blockers.push(`保留资源 ${reference.collection}.${reference.field} (${reference.id}) 引用待删资源 ${String(reference.value)}`)
+    if (removedCollections.has(reference.collection) || deleted.has(referenceKey(reference.collection, reference.id))) continue
+    const target = referenceKey(reference.relatedCollection, reference.value)
+    if (deleted.has(target) || deletedItems.has(target)) blockers.push(`保留资源 ${reference.collection}.${reference.field} (${reference.id}) 引用待删资源 ${String(reference.value)}`)
   }
-  // 即使实例未返回系统内置关系，也不能漏掉 settings 和管理员常见的文件引用。
+  // 即使实例未返回系统内置关系，也不能漏掉 settings 和管理员的常见引用。
   for (const [field, value] of Object.entries(snapshot.settings)) {
-    if (deleted.has(JSON.stringify(['directus_files', value])) || deleted.has(JSON.stringify(['directus_folders', value]))) blockers.push(`directus_settings.${field} 引用待删资源 ${String(value)}`)
+    if (!isId(value)) continue
+    if (deleted.has(referenceKey('directus_files', value)) || deleted.has(referenceKey('directus_folders', value))
+      || (field === 'public_registration_role' && deleted.has(referenceKey('directus_roles', value)))) blockers.push(`directus_settings.${field} 引用待删资源 ${String(value)}`)
   }
   for (const row of snapshot.resources.users) {
-    if (deleted.has(JSON.stringify(['directus_users', row.id]))) continue
+    if (deleted.has(referenceKey('directus_users', row.id))) continue
     for (const [field, value] of Object.entries(row)) {
-      if (['roles', 'policies', 'files', 'folders'].some((type) => deleted.has(JSON.stringify([`directus_${type}`, value])))) blockers.push(`保留用户 ${String(row.id)}.${field} 引用待删资源 ${String(value)}`)
+      if (isId(value) && ['roles', 'policies', 'files', 'folders'].some((type) => deleted.has(referenceKey(`directus_${type}`, value)))) blockers.push(`保留用户 ${String(row.id)}.${field} 引用待删资源 ${String(value)}`)
     }
   }
 }
@@ -297,7 +335,6 @@ export function primaryKey(state: DirectusState, collection: string): string | u
   return fields.length === 1 ? fields[0]!.field : undefined
 }
 
-function isId(value: unknown): value is Id { return typeof value === 'string' || typeof value === 'number' }
 function asRow(value: unknown): Row { return value && typeof value === 'object' ? value as Row : {} }
 function fingerprint(value: unknown): string {
   const canonical = (input: unknown): unknown => {

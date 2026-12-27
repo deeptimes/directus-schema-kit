@@ -1,15 +1,15 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { Ajv } from 'ajv'
-import { glob } from 'tinyglobby'
+import { loadSeedBatches } from './seed.js'
 import { validateConditions } from './conditions.js'
-import { orderedDefinitions } from './resource-match.js'
+import { object, orderedDefinitions } from './resource-match.js'
 import { validateFolders, validatePermissionChain, validatePresets, validateResourceReferences, validateSettings, validateTranslations } from './resource-validation.js'
 import { formatAjvErrors } from './config.js'
 import { DskError } from './errors.js'
-import { orderedCollections } from './collections.js'
+import { orderedCollections, validateSchemaTargets } from './collections.js'
 import { calculateSourceDigest, sourceFiles } from './manifest.js'
-import { manifestJsonSchema, seedJsonSchema } from './schemas.js'
+import { manifestJsonSchema } from './schemas.js'
 import type { DskConfig, Manifest } from './types.js'
 
 const validateManifestSchema = new Ajv({ allErrors: true, strict: false }).compile(manifestJsonSchema)
@@ -21,15 +21,34 @@ export function validateManifest(
   const validate = validateManifestSchema
   if (!validate(manifest)) {
     errors.push(...formatAjvErrors(validate.errors).map((item) => `manifest${item}`))
+    if (!object(manifest?.resources)) return errors
     if (Array.isArray(manifest.resources?.folders)) errors.push(...validateFolders(manifest.resources.folders))
     if (Array.isArray(manifest.resources?.presets)) errors.push(...validatePresets(manifest.resources.presets))
-    if (manifest.resources?.roles && manifest.resources.policies && manifest.resources.access && manifest.resources.permissions) {
+    const { roles, policies, access, permissions } = manifest.resources
+    if ([roles, policies, access, permissions].every(Array.isArray)) {
       errors.push(...validatePermissionChain(manifest.resources))
     }
     if (Array.isArray(manifest.resources?.settings)) errors.push(...validateSettings(manifest.resources.settings))
     if (Array.isArray(manifest.resources?.translations)) errors.push(...validateTranslations(manifest.resources.translations))
     return errors
   }
+
+  errors.push(...validateSchemaTargets(manifest, supplementalRelations !== undefined))
+  for (const collection of manifest.collections) {
+    if (!object(collection.meta) || (collection.schema !== null && !object(collection.schema))) errors.push('集合 meta 或 schema 无效')
+  }
+  for (const field of manifest.fields) {
+    if (!object(field.meta) || typeof field.field !== 'string' || !field.field.trim() || typeof field.type !== 'string' || !field.type.trim()
+      || (field.type === 'alias' ? field.schema !== null : !object(field.schema))) {
+      errors.push('字段名称、类型、meta 或 schema 无效')
+    }
+  }
+  for (const relation of manifest.relations) {
+    if (typeof relation.field !== 'string' || !relation.field.trim()
+      || (relation.related_collection !== null && (typeof relation.related_collection !== 'string' || !relation.related_collection.trim()))
+      || (relation.schema != null && !object(relation.schema))) errors.push('关系字段、目标集合或 schema 无效')
+  }
+  if (errors.length) return errors
 
   collectDefinitionDuplicates(manifest.collections, (item) => item.collection, '集合', errors)
   collectDefinitionDuplicates(manifest.fields, (item) => `${item.collection}.${item.field}`, '字段', errors)
@@ -79,7 +98,8 @@ export function validateManifest(
   }
   if (config.validation?.requireChineseTranslations) {
     for (const item of manifest.fields) {
-      if (!item.meta.translations?.some((translation) => translation.language === 'zh-CN' && translation.translation.trim())) {
+      if (!Array.isArray(item.meta.translations) || !item.meta.translations.some(translation =>
+        translation?.language === 'zh-CN' && typeof translation.translation === 'string' && translation.translation.trim())) {
         errors.push(`字段 ${item.collection}.${item.field} 缺少 zh-CN 翻译`)
       }
     }
@@ -146,7 +166,7 @@ export async function readValidatedManifest(options: WorkspaceOptions): Promise<
     manifest = parsed as Manifest
   } catch (error) {
     if (error instanceof DskError) throw error
-    throw new DskError(`Manifest 不是有效 JSON: ${manifestPath}`, 'VALIDATION_ERROR', [error instanceof Error ? error.message : String(error)])
+    throw new DskError(`Manifest 不是有效 JSON: ${manifestPath}`, 'VALIDATION_ERROR')
   }
 
   const errors = validateManifest(manifest, options.config)
@@ -160,22 +180,8 @@ export async function readValidatedManifest(options: WorkspaceOptions): Promise<
 
 export async function validateWorkspace(options: WorkspaceOptions): Promise<{ manifest: Manifest; seedFiles: number }> {
   const manifest = await readValidatedManifest(options)
-  const errors: string[] = []
-  const seedFiles = await glob(options.config.paths.seeds, { cwd: options.configDirectory, absolute: true, onlyFiles: true })
-  const ajv = new Ajv({ allErrors: true, strict: false })
-  const validateSeed = ajv.compile(seedJsonSchema)
-  for (const file of seedFiles.sort()) {
-    try {
-      const value: unknown = JSON.parse(readFileSync(file, 'utf8'))
-      if (!validateSeed(value)) {
-        errors.push(...formatAjvErrors(validateSeed.errors).map((item) => `${path.relative(options.projectRoot, file)}${item}`))
-      }
-    } catch (error) {
-      errors.push(`${path.relative(options.projectRoot, file)}: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-  if (errors.length > 0) throw new DskError('工作区校验失败', 'VALIDATION_ERROR', errors)
-  return { manifest, seedFiles: seedFiles.length }
+  const batches = await loadSeedBatches(options.config.paths.seeds, options.configDirectory)
+  return { manifest, seedFiles: batches.length }
 }
 
 function collectDefinitionDuplicates<T extends { source?: string }>(items: T[], key: (item: T) => string, label: string, errors: string[]): void {

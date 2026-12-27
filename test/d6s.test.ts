@@ -160,6 +160,39 @@ test('官方省略的属性可缺省，已提供的集合、字段和关系身�
   }
 })
 
+test('字段与关系重复提供的外键目标必须一致，冲突时不能用文件头证明版本', async () => {
+  const { write, read, articles, pullReport } = fixture()
+  const collection = 'articles'
+  const target = { foreign_key_table: 'directus_users', foreign_key_column: 'id' }
+  const relation = { collection, field: 'id', related_collection: target.foreign_key_table, schema: target }
+  const check = async (schema: object) => {
+    write('schema/' + articlesFile, { ...articles, fields: [{ ...articles.fields[0], schema }], relations: [relation] })
+    return read({ ...pullReport, relations: 1 })
+  }
+  for (const schema of [{}, target]) assert.deepEqual((await check(schema)).diagnostics, [])
+  for (const schema of [{ foreign_key_table: 'other' }, { foreign_key_column: 'other' }, { foreign_key_table: null }]) {
+    const remote = await check(schema)
+    assert.ok(remote.diagnostics.some(item => item.code === 'INVALID_SCHEMA_FILE' && item.blocking))
+    assert.equal(remote.metadata.directus, undefined)
+    const report = compareSnapshot({ manifest: roleManifest, remote, scope: { schema: false, resources: ['roles'] },
+      expected: { directus: '12.8.0' } })
+    assert.equal(report.complete, false)
+    assert.equal(report.blocked, true)
+  }
+})
+
+test('字段指明物理外键而关系缺少 schema 时，不能当成仅元数据关系', async () => {
+  const { write, read, articles, pullReport } = fixture()
+  const schema = { foreign_key_table: 'directus_users', foreign_key_column: 'id' }
+  const relation = { collection: 'articles', field: 'id', related_collection: 'directus_users' }
+  for (const row of [relation, { ...relation, schema: null }]) {
+    write('schema/' + articlesFile, { ...articles, fields: [{ ...articles.fields[0], schema }], relations: [row] })
+    const remote = await read({ ...pullReport, relations: 1 })
+    assert.ok(remote.diagnostics.some(item => item.code === 'INVALID_SCHEMA_FILE' && item.blocking))
+    assert.equal(remote.metadata.coverage.schema, false)
+  }
+})
+
 test('官方快照省略分组 schema，按空分组读取并保留自定义图标', async () => {
   const { write, read, articles, pullReport } = fixture()
   const definition = { collection: 'articles', meta: { collection: 'articles', icon: 'rss_feed' } }
@@ -346,7 +379,7 @@ test('scope include / exclude 和 --no-schema 不采信前一轮保留的文件�
 
 test('局部快照仅覆盖本轮集合，缺少依赖时保留可读内容并阻断 Schema', async () => {
   const { schema, articles, read, write, pullReport } = fixture()
-  write('schema/metadata.json', { ...schema, files: [articlesFile], snapshot: { directus: '12.7.0', version: 2, vendor: 'sqlite' } })
+  write('schema/metadata.json', { ...schema, files: [articlesFile], snapshot: { directus: '12.8.0', version: 2, vendor: 'sqlite' } })
   write('schema/' + articlesFile, {
     ...articles, relations: [{ collection: 'articles', field: 'id', related_collection: 'categories' }],
   })
@@ -368,10 +401,15 @@ test('检查反向 alias 和 M2A 引用，系统集合自定义字段也需要�
   write('schema/' + usersFile, users)
   for (const change of [
     { meta: { one_field: 'missing' } },
-    { related_collection: null, meta: { one_allowed_collections: ['articles', 'missing'] } },
+    { related_collection: 'articles', meta: { one_field: 'id' } },
+    { related_collection: null, meta: null },
+    { related_collection: null, meta: { one_allowed_collections: ['articles'] } },
+    { related_collection: null, meta: { one_collection_field: 'id', one_allowed_collections: ['articles', 'missing'] } },
   ]) {
     write('schema/' + articlesFile, { ...articles, relations: [{ ...relation, ...change }] })
-    assert.ok((await read(report)).diagnostics.some((item) => item.code === 'UNRESOLVED_REFERENCE'))
+    const remote = await read(report)
+    assert.ok(remote.diagnostics.some((item) => item.code === 'UNRESOLVED_REFERENCE' && item.blocking))
+    assert.equal(remote.metadata.directus, undefined)
   }
 })
 
@@ -406,6 +444,19 @@ test('缺少 pull 报告仅供诊断；拒绝未知 CLI、未知快照格式和�
     const remote = await read()
     assert.ok(remote.diagnostics.some((item) => item.blocking && item.resource === 'schema'))
     assert.equal(remote.metadata.coverage.schema, false)
+  }
+})
+
+test('不支持的 Directus 版本无法证明 Schema 或同批资源一致', async () => {
+  const { write, schema, read } = fixture()
+  for (const directus of ['12.7.0', '13.0.0']) {
+    write('schema/metadata.json', { ...schema, snapshot: { ...schema.snapshot, directus } })
+    const remote = await read()
+    assert.ok(remote.diagnostics.some(item => item.blocking && item.code === 'UNSUPPORTED_FORMAT'))
+    assert.equal(remote.metadata.coverage.schema, false)
+    const report = compareSnapshot({ manifest: roleManifest, remote, scope: { schema: false, resources: ['roles'] } })
+    assert.equal(report.complete, false)
+    assert.equal(report.blocked, true)
   }
 })
 

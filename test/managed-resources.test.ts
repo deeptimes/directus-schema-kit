@@ -283,6 +283,21 @@ test('授权关键字段不可读时即使显式确认也不能登记', async ()
   assert.equal(existsSync(file), false)
 })
 
+test('Access 维度读取不完整时无法排除匿名授权，阻止新增 Permission 和认领', async () => {
+  const { rows, run, adopt, writes, file } = workspace()
+  const read = resource('permissions', { key: 'read', data: { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] } })
+  rows.policies = [readPolicy]
+  for (const partial of [{ role: null, policy: 'p' }, { user: null, policy: 'p' }, { role: null, user: null }]) {
+    rows.access = [{ id: 'g', ...partial }]
+    for (const result of [await run([read]), await adopt([read])]) {
+      assert.equal(result.status, 'blocked')
+      assert.equal(result.resources[0]?.status, 'unknown')
+    }
+  }
+  assert.equal(existsSync(file), false)
+  assert.deepEqual(writes, [])
+})
+
 test('直接引用未声明的管理员 Policy 的现存 Access 不得自动认领', async () => {
   const { run, adopt, rows } = workspace()
   rows.roles = [role]
@@ -598,6 +613,68 @@ test('策略提权或新增管理员绑定须覆盖会继承权限的全部子�
 
 const owner = { ...policy, data: { name: 'Read', admin_access: true } }
 const adminGrant = { id: 'g', role: 'one', user: null, policy: 'p' }
+
+test('其他角色的继承链不可读时不能排除下游提权', async () => {
+  const { rows, run, adopt, writes } = workspace()
+  rows.roles = [role, { id: 'other', name: 'Other', parent: null }]
+  rows.policies = [{ ...readPolicy, admin_access: true }]
+  assert.equal((await adopt([editor, owner])).status, 'success')
+  for (const parent of [undefined, 'missing', 'other']) {
+    rows.roles[1]!.parent = parent
+    for (const plan of [await run([editor, owner, grant]), await adopt([editor, owner, grant])]) {
+      assert.equal(plan.status, 'blocked')
+      assert.equal(plan.resources.find(item => item.key === 'grant')?.status, 'unknown')
+    }
+  }
+  assert.deepEqual(writes, [])
+  rows.roles[1]!.parent = null
+  assert.equal((await run([editor, owner, grant], true)).status, 'success')
+})
+
+test('先撤销旧绑定或收紧 Permission，再通过父级继承同一策略', async () => {
+  const { rows, run, adopt, writes, state } = workspace()
+  const child = resource('roles', { key: 'child', data: { name: 'Child', parent: null } })
+  const attach = { ...child, data: { ...child.data, parent: ref('roles.editor') } }
+  const read = resource('permissions', { key: 'read', data: { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] } })
+  const limited = { ...read, data: { ...read.data, fields: ['title'] } }
+  rows.roles = [role, { id: 'child', ...child.data }]
+  rows.policies = [readPolicy]
+  rows.access = [adminGrant]
+  rows.permissions = [{ id: 1, ...read.data, permissions: {}, validation: null, presets: null }]
+  assert.equal((await run([editor, child, policy, grant, read])).status, 'success')
+  const before = state()
+  for (const change of [limited, { ...read, delete: true }, { ...grant, delete: true }]) {
+    const items = [editor, attach, policy, change]
+    for (const result of [await run(items, false, true), await adopt(items)]) {
+      assert.equal(result.status, 'blocked')
+      assert.equal(result.resources.find(row => row.key === 'child')?.status, 'review')
+    }
+  }
+  assert.deepEqual(writes, [])
+  assert.deepEqual(state(), before)
+  rows.permissions[0]!.fields = ['title']
+  assert.equal((await run([editor, attach, limited], true)).status, 'success')
+})
+
+test('撤销角色 Access 时不提前扩展原策略的权限，整条授权链删除仍可执行', async () => {
+  const { rows, run, adopt, writes } = workspace()
+  const read = resource('permissions', { key: 'read', data: { policy: 'p', collection: 'articles', action: 'read', fields: ['*'] } })
+  rows.roles = [role]
+  rows.policies = [readPolicy]
+  rows.access = [adminGrant]
+  const revoke = { ...grant, delete: true }
+  assert.equal((await run([editor, policy, grant])).status, 'success')
+  const studio = { ...policy, data: { name: 'Read', app_access: true } }
+  for (const items of [[editor, policy, revoke, read], [editor, studio, revoke]]) {
+    assert.equal((await run(items, false, true)).status, 'blocked')
+    assert.equal((await adopt(items)).status, 'blocked')
+  }
+  rows.permissions = [{ id: 1, ...read.data, permissions: {}, validation: null, presets: null }]
+  assert.equal((await run([editor, policy, grant, read])).status, 'success')
+  const all = [editor, policy, grant, read].map(item => ({ ...item, delete: true }))
+  assert.equal((await run(all, true, true)).status, 'success')
+  assert.deepEqual(writes, [])
+})
 
 test('已核对的管理员授权不能覆盖未声明的中间继承，手动复核后再次检查应收敛', async () => {
   const { rows, run, adopt, writes } = workspace()

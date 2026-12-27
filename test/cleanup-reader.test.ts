@@ -41,6 +41,33 @@ test('无法完整读取的引用源必须在写入前失败', async () => {
   await assert.rejects(() => readCleanupSnapshot(fixture.reader), /directus_unknown/)
 })
 
+test('保留资源的外键、M2A 归属缺列或外键不指向主键时拒绝清理，显式 null 仍有效', async () => {
+  const reference = { collection: 'directus_settings', field: 'featured', related_collection: 'old' }
+  for (const [relation, settings] of [
+    [reference, { id: 1 }],
+    [{ ...reference, related_collection: null, meta: { one_collection_field: 'source', one_allowed_collections: ['old'] } }, { id: 1, featured: 'record' }],
+    [{ ...reference, schema: { foreign_key_column: 'slug' } }, { id: 1, featured: 'post' }],
+  ]) {
+    const fixture = reader({ '/relations': [relation], '/settings': settings })
+    await assert.rejects(() => readCleanupSnapshot(fixture.reader, 'data'), /directus_settings.featured/)
+  }
+  const empty = reader({ '/relations': [reference], '/settings': { id: 1, featured: null } })
+  assert.deepEqual((await readCleanupSnapshot(empty.reader, 'data')).references, [])
+})
+
+test('reset 枚举所有待删除的系统资源类型及 M2A，clean 不扩大范围', async () => {
+  const fixture = reader({
+    '/relations': [
+      { collection: 'directus_settings', field: 'featured', related_collection: 'directus_presets' },
+      { collection: 'directus_settings', field: 'item', related_collection: null, meta: { one_collection_field: 'source', one_allowed_collections: ['directus_access'] } },
+    ],
+    '/settings': { id: 1, featured: 7, source: 'directus_access', item: 'binding' },
+  })
+  assert.deepEqual((await readCleanupSnapshot(fixture.reader, 'data')).references, [])
+  const snapshot = await readCleanupSnapshot(fixture.reader)
+  assert.deepEqual(snapshot.references.map((ref) => ref.relatedCollection), ['directus_presets', 'directus_access'])
+})
+
 test('快照只请求系统资源的持久字段，避免反向关联数组变化误判管理员授权被改写', async () => {
   const fixture = reader({
     '/fields': [

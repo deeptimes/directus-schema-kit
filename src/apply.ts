@@ -1,5 +1,6 @@
+import { safeErrorMessage } from './redaction.js'
 import { DskError } from './errors.js'
-import { orderedCollections } from './collections.js'
+import { orderedCollections, validateSchemaTargets } from './collections.js'
 import type { ApplyItem, ApplyResult, FieldDefinition, Manifest, Plan, PlanOperation } from './types.js'
 
 export interface SchemaWriter {
@@ -20,6 +21,8 @@ export async function executeApply(options: {
   if (options.plan.manifestDigest !== options.manifest.source.digest) {
     throw new DskError('Plan 与 Manifest 摘要不一致', 'VALIDATION_ERROR', ['请重新生成 Plan'])
   }
+  const targetErrors = validateSchemaTargets(options.manifest)
+  if (targetErrors.length) throw new DskError(targetErrors[0]!, 'VALIDATION_ERROR', targetErrors.slice(1))
   const dryRun = options.dryRun ?? false
   const blocked = options.plan.operations.filter((item) => item.action === 'conflict' || item.action === 'dangerous')
   const executable = orderedOperations(options.manifest, options.plan)
@@ -127,6 +130,5 @@ function toApplyItem(operation: PlanOperation): ApplyItem {
 }
 
 function formatError(error: unknown): string {
-  if (error instanceof DskError) return [error.message, ...error.details].join(': ')
-  return error instanceof Error ? error.message : String(error)
+  return safeErrorMessage(error instanceof DskError ? [error.message, ...error.details].join(': ') : error)
 }

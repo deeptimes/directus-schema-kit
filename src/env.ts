@@ -1,22 +1,13 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import process from 'node:process'
+import { parseEnv } from 'node:util'
 import { DskError } from './errors.js'
 import type { DskConfig } from './types.js'
 
 export function loadProjectEnvironment(config: DskConfig, configDirectory: string): Record<string, string> {
-  const values: Record<string, string> = {}
   const envPath = path.resolve(configDirectory, config.env?.file ?? '../.env')
-  if (existsSync(envPath)) {
-    for (const rawLine of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
-      const line = rawLine.trim()
-      if (!line || line.startsWith('#')) continue
-      const separator = line.indexOf('=')
-      if (separator < 1) continue
-      const key = line.slice(0, separator).trim()
-      const rawValue = line.slice(separator + 1).trim()
-      values[key] = unquote(rawValue)
-    }
-  }
+  const values = parseEnv(existsSync(envPath) ? readFileSync(envPath, 'utf8') : '') as Record<string, string>
   for (const name of config.env?.allowedVariables ?? []) {
     if (process.env[name] !== undefined) values[name] = process.env[name]
   }
@@ -77,10 +68,7 @@ export function resolveHostPolicy(hostname: string, allowedHosts: string[] = [])
   }
 }
 
-export function directusConnection(config: DskConfig, configDirectory: string): { url: string; token?: string; databaseClient?: string } {
-  const environment = loadProjectEnvironment(config, configDirectory)
-  const rawUrl = environment.PUBLIC_URL
-  if (!rawUrl) throw new DskError('缺少 PUBLIC_URL', 'CONFIG_ERROR', ['请在 Directus 项目的 .env 或 shell 环境中配置'])
+export function parseDirectusUrl(rawUrl: string): URL {
   let url: URL
   try {
     url = new URL(rawUrl)
@@ -90,6 +78,17 @@ export function directusConnection(config: DskConfig, configDirectory: string): 
   if (!['http:', 'https:'].includes(url.protocol)) {
     throw new DskError(`拒绝连接不支持的 Directus 协议: ${url.protocol}`, 'CONFIG_ERROR', ['只允许 http / https'])
   }
+  if (url.username || url.password || /[?#]/.test(url.href)) {
+    throw new DskError('PUBLIC_URL 不允许包含凭据、查询参数或片段', 'CONFIG_ERROR')
+  }
+  return url
+}
+
+export function directusConnection(config: DskConfig, configDirectory: string): { url: string; token?: string; databaseClient?: string } {
+  const environment = loadProjectEnvironment(config, configDirectory)
+  const rawUrl = environment.PUBLIC_URL
+  if (!rawUrl) throw new DskError('缺少 PUBLIC_URL', 'CONFIG_ERROR', ['请在 Directus 项目的 .env 或 shell 环境中配置'])
+  const url = parseDirectusUrl(rawUrl)
   assertDevelopmentEnvironment(config)
   const policy = resolveHostPolicy(url.hostname, config.safety?.allowedHosts ?? [])
   if (!policy.allowed) {
@@ -213,11 +212,4 @@ function isPrivateCidr(base: number, prefix: number): boolean {
 
 function ipv4ToString(ip: number): string {
   return [24, 16, 8, 0].map((shift) => (ip >>> shift) & 255).join('.')
-}
-
-function unquote(value: string): string {
-  if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
-    return value.slice(1, -1)
-  }
-  return value
 }

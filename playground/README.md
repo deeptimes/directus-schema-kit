@@ -1,6 +1,6 @@
 # Directus Playground
 
-独立的 Directus 本地项目，使用 IT 博客模型验证分类、标签、文章、文件、评论、会员资料以及 Public 和 Blog Member 权限。当前 playground 使用 Node.js 26 和 Directus 12.8.0 + SQLite，兼容结论见 [兼容性](../docs/user/compatibility.md)。
+独立的 Directus 本地项目，使用 IT 博客模型验证分类、标签、文章、文件、评论、会员资料以及 Public 和 Blog Member 权限。playground 要求 Node.js 26+，固定 Directus 12.8.0 + SQLite。DSK 的版本范围见[兼容性](../docs/user/compatibility.md)。
 
 ## 安装、升级与启动
 
@@ -12,7 +12,7 @@ pnpm bootstrap
 pnpm dev
 ```
 
-已有数据库必须先备份，`bootstrap` 会安装或迁移 Directus 系统表。数据位于 `database/`，上传文件位于 `uploads/`；备份应覆盖数据库、上传文件和本地环境配置。不要直接使用 v11 读取已迁移的 v12 数据库。
+已有数据库必须先备份，`bootstrap` 会安装或迁移 Directus 系统表。备份应覆盖 `database/`、`uploads/` 和本地环境配置。不要用旧版本服务直接读取迁移后的数据库。
 
 首次初始化在 `.env` 设置管理员邮箱、密码和安全 `ADMIN_TOKEN`；已存在的管理员不会被 bootstrap 重置。DSK 连接变量为 `PUBLIC_URL` / `ADMIN_TOKEN`，Directus license 可通过自身设置或 `LICENSE_KEY` 配置。
 
@@ -42,7 +42,7 @@ pnpm dsk resources apply
 
 ## v3 双实例测试
 
-v3 的 d6s 跨环境矩阵不需要把 playground 拆成多个完整子项目。保持本目录作为 dev（8055），另起一个一次性 target：
+d6s 推荐固定 `@directus/cli@12.5.2`。保持本目录作为 dev（8055），另起一个一次性 target，确保双方 Directus 版本（含 patch）和数据库 vendor 一致。
 
 - 独立 SQLite 文件、独立 uploads 目录、端口 8056；
 - 通过环境变量覆盖 `DB_FILENAME`、`STORAGE_LOCAL_ROOT`、`PORT` 和 `PUBLIC_URL`；
@@ -65,7 +65,7 @@ pnpm dev:v3           # http://127.0.0.1:8056
 
 ## 回归范围
 
-CI 保留 12.7.0 的服务测试，使用 playground 的 12.8.0 依赖运行隔离 SQLite 测试。回归覆盖八类关系、基础字段、Seed、系统资源、幂等与 Clear，有许可时验证自定义权限过滤，无许可时验证写入前阻断。连接测试实例的方法见 [DSK 实现与验收](../docs/maintainer/development.md)。
+隔离 SQLite 测试使用 playground 的 Directus 12.8.0 依赖。回归覆盖八类关系、基础字段、Seed、系统资源、幂等与 Clear，有许可时验证自定义权限过滤，无许可时验证写入前阻断。连接测试实例的方法见 [DSK 实现与验收](../docs/maintainer/development.md)。
 
 Data Studio 浏览器回归已覆盖文章编辑、八类关系、字段条件和独立的只读角色。博客的 `Blog Member` 是 API 角色，`app_access: false`。有许可的 Studio 验收使用额外登录策略和个人视图。共享视图的封面依赖 `directus_files.modified_on`，会员字段白名单没有此项。不要为了浏览器测试扩大会员权限。详见[验收记录](../docs/maintainer/v3-test-plan.md#本轮发布前复验)。
 

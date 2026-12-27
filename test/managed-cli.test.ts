@@ -56,7 +56,7 @@ test('受管 CLI：旧项目一次认领、只读检查、显式更换实例、�
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   const context = { cwd, packageVersion: '3.1.0' }
   const file = (name: string) => path.join(cwd, 'dsk', name)
-  writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ dependencies: { directus: '12.7.0' } }))
+  writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ dependencies: { directus: '12.8.0' } }))
   await initCommand(context, false)
   const config = JSON.parse(readFileSync(file('config.json'), 'utf8'))
   delete config.managedResources

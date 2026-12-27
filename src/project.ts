@@ -9,8 +9,11 @@ export interface DirectusProject {
   directusVersion: string
 }
 
-export const supportedDirectusMajorVersions = [11, 12] as const
-export const supportedDirectusVersion = supportedDirectusMajorVersions.map(String).join('.x、') + '.x'
+export function isSupportedDirectusVersion(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const match = /^12\.([1-9]\d*)\.(?:0|[1-9]\d*)$/.exec(value)
+  return match !== null && Number(match[1]) >= 8
+}
 
 export function discoverDirectusProject(startDirectory: string): DirectusProject {
   let current = path.resolve(startDirectory)
@@ -26,7 +29,7 @@ export function discoverDirectusProject(startDirectory: string): DirectusProject
         if (!isSupportedDirectusVersion(effectiveVersion)) {
           throw new DskError(
             `不支持 Directus ${installedVersion ?? directusVersion}`, 'CONFIG_ERROR',
-            [`当前仅支持 Directus ${supportedDirectusVersion}`],
+            ['当前要求 Directus 12.x 稳定版，最低版本为 12.8.0'],
           )
         }
         return { root: current, packageJsonPath, packageJson, directusVersion: effectiveVersion }
@@ -53,20 +56,15 @@ function installedDirectusVersion(projectRoot: string): string | null {
 }
 
 function normalizeDeclaredVersion(value: string): string {
-  const match = /(?:^|[\s~^>=<|])((?:11|12)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=$|[\s|])/.exec(value)
+  const match = /^(?:[~^=]|>=)?\s*(\d+\.\d+\.\d+)(?=$|\s)/.exec(value.trim())
   return match?.[1] ?? value
-}
-
-function isSupportedDirectusVersion(value: string): boolean {
-  const match = /^(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(value)
-  return match !== null && supportedDirectusMajorVersions.includes(Number(match[1]) as typeof supportedDirectusMajorVersions[number])
 }
 
 function readPackageJson(filePath: string): Record<string, unknown> {
   try {
     return JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>
-  } catch (error) {
-    throw new DskError(`无法读取 ${filePath}: ${error instanceof Error ? error.message : String(error)}`, 'CONFIG_ERROR')
+  } catch {
+    throw new DskError(`无法读取有效 JSON: ${filePath}`, 'CONFIG_ERROR')
   }
 }
 

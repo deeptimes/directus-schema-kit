@@ -1,22 +1,29 @@
 # 兼容性
 
+## 升级到 3.2.1
+
+DSK 3.2.1 要求 **Node.js 26+** 和 **Directus `>=12.8.0 <13` 正式版**，不接受预发布版。先用 `node --version` 核对本地和 CI 版本，并确认项目使用的 Directus 版本。升级后运行 `dsk build` 并审查 Manifest，再执行 `dsk build --check` 和 `dsk validate`。格式仍为 V1，`generator.version` 会更新。
+
+旧工作区再次运行 `dsk init` 会保留已有说明。请核对[使用原则](../../README.md#使用原则)和[清理边界](./cli-reference.md#开发环境清理)，尤其是 `clear` 会删除未声明集合中指向目标集合的关系字段及其数据。
+
 ## 认证基线
 
-DSK 3.2.0 要求 Node.js 22+，完整 playground 使用 Node.js 26。离线适配器已验证官方 `@directus/cli` **12.5.1 / 12.5.2** 的 JSON 文件与报告。详见[测试矩阵](../maintainer/v3-test-plan.md#v32-3-离线比较与官方-d6s)。
+当前范围内仅验证了 **Directus 12.8.0**。以下是 DSK 3.2 系列在该版本上的验证记录。
+
+官方 d6s 的 CLI 版本独立于 Directus 服务端版本。推荐固定 `@directus/cli@12.5.2`，离线 SDK 仍识别 CLI 12.5.1 和 12.5.2 的 JSON 文件与报告。详见[测试矩阵](../maintainer/v3-test-plan.md#v32-3-离线比较与官方-d6s)。
 
 | Directus | 已验证 | 验证边界 |
 | --- | --- | --- |
 | 12.8.0 + PostgreSQL 18.7 | provisioning、二次 plan、官方 CLI 12.5.2 双目标 pull / diff / push、mirror、受限导出、scope、离线比较、含自定义权限的完整分发、Studio 只读角色和自定义权限 | 真实环境的审批和基线由项目负责 |
 | 12.8.0 + SQLite（Node.js 26，playground） | 既有库副本迁移、隔离实例的 provisioning、受管登记、clean / reset、SQLite 索引、d6s、Studio 八类关系、翻译与字段条件 | 自定义权限的 Studio 交互在 PostgreSQL 上验收 |
-| 12.7.0 + SQLite | Directus bootstrap、`dsk bootstrap` 默认初始化、doctor、schema apply / 二次 plan unchanged、seed、settings（含 `custom_css` / `module_bar` / theme overrides）、folders、presets、translations、roles / policies / access / permissions、>100 Translation Strings / 字段条件、clean / reset、d6s pull / diff / push / mirror 删除 | 自定义权限的 Studio 交互在 12.8.0 上验收 |
 
-三套环境均已用完整 playground 核对 131 项 Schema、10 条 Seed、Studio 文章编辑，以及自定义权限关闭时的写入阻断和开启时的 35 条资源与会员 API。许可和实际覆盖范围见[测试矩阵](../maintainer/v3-test-plan.md#本轮发布前复验)。
+许可和实际覆盖范围见[测试矩阵](../maintainer/v3-test-plan.md#本轮发布前复验)。
 
 其他 Directus 版本、数据库 vendor 和部署方式不在当前认证范围；需要时单独验证，不能把“代码接受”当作已认证。
 
 ## 从 3.1.0 升级
 
-1. 保留现有配置。缺少 `managedResources` 或配置为 `enabled: false` 的项目继续按原模式同步。两版 SQLite 都验证了旧配置和[显式认领](./cli-reference.md#本地受管登记)。
+1. 保留现有配置。缺少 `managedResources` 或配置为 `enabled: false` 的项目继续按原模式同步。接入登记前先预览[显式认领](./cli-reference.md#本地受管登记)。
 2. 升级包后先运行 `dsk build`，审查并提交生成结果，再运行 `dsk build --check` 和 `dsk validate`。格式仍为 `manifestVersion: 1`，即使 DSL 没有改动，`generator.version` 的变化也会使旧产物无法通过 `--check`。
 3. 核对 `dsk plan` 和 `dsk resources apply --dry-run`。新版本拒绝非布尔 `delete`、错误类型的引用，以及保留项对缺失或待删除资源的引用。旧版可能将字符串 `'false'` 写成 `true`，务必对照源码复查删除意图。
 
@@ -38,16 +45,11 @@ DSK 3.2.0 要求 Node.js 22+，完整 playground 使用 Node.js 26。离线适�
 
 ## SQLite 条件唯一索引兼容补丁
 
-Directus 12.7.0 和 12.8.0 使用的 SQLite inspector 均会将单列条件唯一索引误报为全局唯一。12.8.0 在未打补丁时也复现了该问题。REST `/fields` 不提供索引条件，DSK 会继续严格比较 `schema.is_unique`。
+Directus 12.8.0 的 SQLite inspector 在未打补丁时会将单列条件唯一索引误报为全局唯一。REST `/fields` 不提供索引条件，DSK 会继续严格比较 `schema.is_unique`。
 
-在**运行 Directus 的项目**中按实际安装的版本选取补丁。补丁让 inspector 跳过 `partial = 1` 的索引，不修改数据库。复合唯一和条件唯一均不算字段全局唯一。同一字段另有全局唯一索引时，仍识别为全局唯一。
+仅当**运行 Directus 的项目**使用 `@directus/schema@14.0.3` 时应用[对应补丁](../patches/@directus__schema@14.0.3.patch)。补丁让 inspector 跳过 `partial = 1` 的索引，不修改数据库。复合唯一和条件唯一均不算字段全局唯一。同一字段另有全局唯一索引时，仍识别为全局唯一。
 
-| Directus | `@directus/schema` | 补丁 |
-| --- | --- | --- |
-| 12.8.0 | 14.0.3 | [14.0.3 补丁](../patches/@directus__schema@14.0.3.patch) |
-| 12.7.0 | 14.0.2 | [14.0.2 补丁](../patches/@directus__schema@14.0.2.patch) |
-
-以 14.0.3 为例，将对应补丁复制到项目的 `patches/`，将以下配置合并到项目根目录的 `pnpm-workspace.yaml`。
+将补丁复制到项目的 `patches/`，将以下配置合并到项目根目录的 `pnpm-workspace.yaml`。
 
 ```yaml
 patchedDependencies:
@@ -62,7 +64,9 @@ patchedDependencies:
 
 | 项目 | 支持范围 |
 | --- | --- |
-| Node.js | 22+ |
+| Node.js | 26+ |
+| Directus | `>=12.8.0 <13` 正式版，已验证 12.8.0 |
+| `@directus/cli` | 推荐 12.5.2，离线 SDK 识别 12.5.1 / 12.5.2 |
 | Manifest | 格式 V1 |
 | 操作系统 | CI 使用 Linux；日常开发支持 macOS |
 
@@ -89,4 +93,4 @@ Interface 与 Field Type 分离。Markdown、Tags、Code、Toggle 分别映射�
 | Translations | `relation.translations()` | translations junction + languages relation + alias |
 | M2A | `relation.m2a()` | junction + discriminator + nullable-target relation + alias |
 
-接口依据以 [Directus 12.7.0 字段常量](https://github.com/directus/directus/blob/v12.7.0/packages/constants/src/fields.ts) 和 [Relation 类型](https://github.com/directus/directus/blob/v12.7.0/packages/types/src/relations.ts) 为准。
+字段与关系的公开 API 和示例见 [Schema DSL](./schema-dsl.md)。

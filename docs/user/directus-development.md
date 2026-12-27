@@ -4,7 +4,7 @@ DSK 是 Directus 项目的本地开发配套 CLI。Directus 负责运行服务�
 
 ## 文件与职责
 
-在已有 Directus 项目中安装并执行 `pnpm dsk init`。初始化不会覆盖已有文件，非 Directus 项目会被拒绝。安装与基础命令见 [README](../../README.md)。
+使用 Node.js 26+ 和 Directus `>=12.8.0 <13` 正式版。在已有 Directus 项目中安装并执行 `pnpm dsk init`。初始化不会覆盖已有文件，非 Directus 项目会被拒绝。安装与基础命令见 [README](../../README.md)。
 
 ```text
 dsk/
@@ -18,7 +18,7 @@ dsk/
   generated/manifest.json  # build 产物，禁止手改
 ```
 
-`init` 从安装包复制静态 Markdown 模板到 `dsk/docs`，不在代码里拼接文档；已有文件不会被覆盖。`dsk/docs/ai-guide.md` 包含 Directus 11 / 12 / v3 的兼容与安全约束，完整参考以 `node_modules/@deeptimes/directus-schema-kit/docs/user/README.md` 为准。旧项目根目录的 `docs/directus-schema-kit.md` 不会被自动删除，请审阅并合并项目定制内容后自行迁移到 `dsk/docs/`；旧 `.ai/directus-schema-kit.md` 也保留。
+`init` 从安装包复制静态 Markdown 模板到 `dsk/docs`。`dsk/docs/ai-guide.md` 包含兼容与安全约束，完整参考以 `node_modules/@deeptimes/directus-schema-kit/docs/user/README.md` 为准。旧项目的 `docs/directus-schema-kit.md` 和 `.ai/directus-schema-kit.md` 会保留，请审阅并合并项目定制内容后迁移到 `dsk/docs/`。
 
 | 内容 | 维护位置与方式 |
 | --- | --- |
@@ -28,7 +28,7 @@ dsk/
 | 类型迁移、重命名和存量数据转换 | 超出 DSK 当前范围，需独立方案 |
 | 测试 / 预发布 / 生产环境发布与实例间同步 | 由 Directus 官方 Environment Sync（`d6s`）承担，DSK 只保证本地开发实例；分工见[环境与发布](#环境与发布) |
 
-可以在 Data Studio 探索模型和界面配置，但需要保留的声明应回写 DSL。DSK 不自动从实例反向生成源码；仅在 Studio 修改已声明属性，会在后续 plan 中产生差异。未声明资源不会自动被删除。
+正式业务模型以 `dsk/` 中的声明为准。Data Studio 可以用于探索和验证。只在 Studio 创建的模型属于临时资源，开发环境清理时可能丢失字段或数据。要正式采用，请将模型写入 DSL，再运行 build、validate 和 plan。DSK 不自动从实例反向生成源码。
 
 ## 本地连接
 
@@ -38,9 +38,9 @@ Directus 项目的 `.env` 或 shell 提供 `PUBLIC_URL`、`ADMIN_TOKEN`；token 
 
 ## 环境与发布
 
-DSK 的定位是**本地开发工具**，架构边界和资源分层见 [架构](./architecture.md)。本地开发库是 Schema 和系统配置资源的 source of truth；DSK 只负责把 `dsk/` 声明应用到本地开发实例，不连接、也不写入测试 / 预发布 / 生产环境。跨环境发布由 **Directus 官方 Environment Sync**（`@directus/cli@12`，命令 `directus-cli` / `d6s`）承担；不要通过修改 `PUBLIC_URL` 把 DSK 指向生产地址。
+DSK 在线命令只连接本地开发实例。消费项目从核对过的开发实例导出发布文件，使用 **Directus 官方 Environment Sync**（命令 `directus-cli` / `d6s`）管理跨环境同步。d6s 可能导出 Studio 临时模型，发布前须检查实际导出范围。DSK 离线 SDK 只比较声明与导出证据，不发起同步。
 
-当前 `PUBLIC_URL` 校验只识别 localhost、RFC1918 私网和 `.local`，不区分开发与生产；一台位于私网的生产实例在技术上仍可被连上。因此“不写生产”是流程约束，不是代码保证，发布配置必须确保该地址永远不指向生产。
+开发和生产使用独立的凭据。生产凭据仅交给消费项目的发布流程，切勿写入开发工作区或注入 DSK 所用的 shell。地址规则无法识别允许网段内的生产实例。执行清理前请核对实际连接目标，尤其要留意 shell 覆盖、代理和端口转发。
 
 ### 为什么不能只用 schema snapshot
 
@@ -48,9 +48,9 @@ Directus 官方 `schema snapshot` / `schema apply` 只处理 Schema（`collectio
 
 ### 官方 Environment Sync（d6s）
 
-d6s 同时处理 Schema 和 Configuration，要求两端 Directus >= 12.2.0（本项目按 12.3+ 基线使用），版本（含 patch）与数据库 vendor 完全一致，并使用两端 admin token。它提供 `pull` / `diff` / `push`，默认 `merge` 只新增和更新，`mirror` 删除需要显式确认；Schema 先应用，Configuration 后在服务端事务中导入，两者不是同一个事务。它使用自己的 sync files 和 `id_map.json`，不读取 DSK 的 `manifest.json`。
+d6s 同时处理 Schema 和 Configuration，要求两端 Directus 版本（含 patch）与数据库 vendor 完全一致，并使用两端 admin token。它提供 `pull` / `diff` / `push`，默认 `merge` 只新增和更新，`mirror` 删除需要显式确认。Schema 先应用，Configuration 后在服务端单独的事务中导入。d6s 使用自己的 sync files 和 `id_map.json`，不读取 DSK 的 `manifest.json`。
 
-请固定已验证的 CLI 版本，见[兼容性](./compatibility.md)、[官方命令参考](https://directus.com/docs/guides/environment-sync/reference)和[同步机制](https://directus.com/docs/guides/environment-sync/how-it-works)。
+推荐固定 `@directus/cli@12.5.2`。CLI 版本独立于服务端，详见[兼容性](./compatibility.md)、[官方命令参考](https://directus.com/docs/guides/environment-sync/reference)和[同步机制](https://directus.com/docs/guides/environment-sync/how-it-works)。
 
 ### 发布前只读检查
 
@@ -161,7 +161,7 @@ d6s sync push --to production
 6. 验证目标环境的权限链、文件夹、书签、翻译和 settings；业务内容 / 文件 / 用户仍需单独确认。
 7. 若 Schema 已应用而 Configuration 失败，按 d6s 提示重新 `diff` 后再次 `push`，不要手工猜测状态。
 
-版本 pin：Directus 服务器按 **12.7.0** 基线，`@directus/cli` 用 **12.5.1**；两端服务器版本含 patch 和数据库 vendor 必须一致。CI 中建议使用 `--no-interactive`，`mirror` 删除必须显式 `--dangerously-allow-delete` 并单独审批。
+当前仅验证 Directus **12.8.0**。CI 中建议使用 `--no-interactive`，`mirror` 删除必须显式 `--dangerously-allow-delete` 并单独审批。
 
 ## 日常 Schema 变更
 
@@ -191,7 +191,7 @@ pnpm dsk apply --dry-run
 - Folders 按 `name + parent + type` 匹配；`type` 区分文件库 `files` 和流程库 `flows`，省略时按 `files` 处理。
 - Presets 按 `collection + bookmark + role + user` 匹配；同 collection 的多个 preset 需要不同 `bookmark`。`user` 非 null 的个人 preset 属于环境本地，d6s 不会 pull。
 - 基础数据：`pnpm dsk seed --dry-run` 只做离线结构校验；`pnpm dsk seed --plan` 查看实例差异，再执行 `pnpm dsk seed`。
-- 自定义资源之间使用稳定 `key` 和 `ref()` 关联；Directus 11 / 12 权限链为 roles → policies → access → permissions。
+- 自定义资源之间使用稳定 `key` 和 `ref()` 关联。Access 将角色绑定到策略，Permissions 定义策略对集合的操作权限。
 - v12 自定义过滤、字段限制、validation 和 presets 需要启用 `custom_permission_rules_enabled`；未启用时连 dry-run 也会在写入前报配置错误，详见 [兼容性](./compatibility.md)。
 - Public permission 使用 `systemRef('policies.public')` 关联内置 policy，不创建副本、不硬编码 UUID。
 - Seed 使用自然键 upsert 和稳定业务键引用；重复执行应收敛为 unchanged，不保存凭证或真实隐私数据。
@@ -227,7 +227,7 @@ pnpm dsk apply --dry-run
 
 ## 重建、失败与审查
 
-`pnpm dsk clear --dry-run` 展示完整 Manifest 声明的自定义 Schema 清理范围。仅在一次性本地实例或初期建模时使用真实 clear：交互执行默认拒绝，非交互必须显式 `--confirm`。它会删除相关结构和数据，也会清除其他自定义集合指向目标集合的关系字段；必须审查完整计划。它永远保护 `directus_*`，不支持局部清理。
+`pnpm dsk clear --dry-run` 展示目标实例和完整删除计划。若临时集合中的关系字段指向声明的目标集合，预览会列出字段和指向。确认后，字段及其数据随目标集合一起删除，临时集合本身保留。外部引用不额外阻断清理。系统集合结构始终受保护。详见 [CLI 清理命令](./cli-reference.md#开发环境清理)。
 
 Apply 串行写入，失败后停止，不提供事务回滚。根据 completed、failed、notExecuted 核对实例后重新 plan，不能假设失败意味着全部未写入。
 

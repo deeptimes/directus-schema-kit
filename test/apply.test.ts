@@ -156,3 +156,40 @@ for (const [name, parent, pattern] of [
     assert.deepEqual(log, [])
   })
 }
+
+test('普通 Schema 校验和 SDK apply 禁止系统集合和未声明来源字段，系统关联目标仍允许', async () => {
+  for (const name of ['directus_users', 'unknown']) {
+    const { manifest, plan } = fixture()
+    manifest.fields.push({ ...manifest.fields[1]!, collection: name })
+    plan.operations.push(create('field', name + '.title'))
+    const writes: string[] = []
+    assert.ok(validateManifest(manifest, defaultConfig).length)
+    await assert.rejects(executeApply({ manifest, plan, writer: fakeWriter(writes) }), /集合/)
+    assert.deepEqual(writes, [])
+  }
+  const { manifest, plan } = fixture()
+  manifest.collections.push(collectionGroup({ name: 'directus_files', label: 'Files' }))
+  assert.ok(validateManifest(manifest, defaultConfig).length)
+  await assert.rejects(executeApply({ manifest, plan, writer: fakeWriter([]) }), /系统集合/)
+})
+
+test('Schema Plan 与被阻断的 apply 报告隐藏嵌套凭据，安全 PATCH 仍使用原始声明', async () => {
+  const { manifest } = fixture()
+  const title = manifest.fields[1]!
+  title.meta.options = { name: 'new' }
+  const state = {
+    collections: manifest.collections.map(row => ({ ...row })), fields: [{ ...title, meta: { ...title.meta, options: { password: 'private-value' } } }], relations: [],
+  }
+  const plan = createPlan(manifest, state, 'http://localhost')
+  assert.doesNotMatch(JSON.stringify(plan), /private-value/)
+  const writer = fakeWriter([])
+  let saved: unknown
+  writer.updateField = async (_, __, data) => { saved = data }
+  const applied = await executeApply({ manifest, plan, writer })
+  assert.equal(applied.status, 'success')
+  assert.deepEqual(saved, { meta: { options: { name: 'new' } } })
+  state.fields[0]!.type = 'text'
+  const blocked = await executeApply({ manifest, plan: createPlan(manifest, state, 'http://localhost'), writer })
+  assert.equal(blocked.status, 'blocked')
+  assert.doesNotMatch(JSON.stringify(blocked), /private-value/)
+})

@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { loadConfig } from './config.js'
-import { loadProjectEnvironment, resolveHostPolicy, validateAllowedHosts } from './env.js'
+import { loadProjectEnvironment, parseDirectusUrl, resolveHostPolicy, validateAllowedHosts } from './env.js'
 import { discoverDirectusProject } from './project.js'
 import { validateWorkspace } from './validate.js'
 import type { DoctorCheck, DoctorResult } from './types.js'
@@ -61,22 +61,18 @@ export async function diagnoseProject(cwd: string, customConfig?: string): Promi
   }
   if (environment.PUBLIC_URL) {
     try {
-      const target = new URL(environment.PUBLIC_URL)
+      const target = parseDirectusUrl(environment.PUBLIC_URL)
       safety.host = target.hostname
-      if (!['http:', 'https:'].includes(target.protocol)) {
-        checks.push({ name: 'target', status: 'fail', message: `不支持的目标协议: ${target.protocol}` })
-      } else {
-        const policy = resolveHostPolicy(target.hostname, allowedHosts)
-        safety.hostAllowed = policy.allowed
-        safety.matchedRule = policy.matchedRule
-        checks.push({
-          name: 'target',
-          status: policy.allowed ? 'pass' : 'fail',
-          message: policy.allowed
-            ? `${target.origin} 命中 ${policy.matchedRule}`
-            : `${target.origin} 不允许：${policy.reason ?? '未命中允许规则'}`,
-        })
-      }
+      const policy = resolveHostPolicy(target.hostname, allowedHosts)
+      safety.hostAllowed = policy.allowed
+      safety.matchedRule = policy.matchedRule
+      checks.push({
+        name: 'target',
+        status: policy.allowed ? 'pass' : 'fail',
+        message: policy.allowed
+          ? `${target.origin} 命中 ${policy.matchedRule}`
+          : `${target.origin} 不允许：${policy.reason ?? '未命中允许规则'}`,
+      })
     } catch (error) {
       checks.push({ name: 'target', status: 'fail', message: error instanceof Error ? error.message : String(error) })
     }

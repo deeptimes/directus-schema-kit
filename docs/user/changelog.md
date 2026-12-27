@@ -2,6 +2,19 @@
 
 > 本文按版本记录变更和当时的验证环境。当前覆盖范围见 [Roadmap](../maintainer/roadmap.md) 和 [兼容性](./compatibility.md)。
 
+## 3.2.1（2026-12-27）
+
+**本版提高最低运行时要求。** 开发机和 CI 需要 Node.js 26+，Directus 需要 12.x 稳定版（最低 12.8.0）。升级后运行 `dsk build`、`dsk build --check` 和 `dsk validate`，核对生成器版本。Manifest 仍为 V1。
+
+- CI 与 playground 统一使用 Directus 12.8.0。项目识别、权限许可检查和离线快照对已知版本使用同一规则。SQLite 补丁仅保留 `@directus/schema@14.0.3`。
+- 在[消费项目文档](./README.md)和初始化模板中明确正式模型以代码为准、本地开发环境可重建、开发与生产隔离。生产同步由消费项目独立调用 d6s。
+- 加固清理模式、删除确认、管理员与保留引用检查。三个清理命令均在文本模式提示[目标实例](./cli-reference.md#开发环境清理)。`clear` 单独列出外部关系字段及其指向，沿用原有删除范围、确认方式和 JSON 格式。
+- 角色继承、Access 撤销和同一策略的权限修改需要按安全顺序分批操作。修复身份歧义、分页截断和授权读取不完整时的误判。详见[受管登记](./cli-reference.md#本地受管登记)。
+- 修复 Seed 自然键匹配、引用依赖顺序和重复执行。拒绝不明确的引用、重复主键和无效写入回执，失败时保留已执行进度。
+- 离线比较补充集合身份、外键、alias、M2A、范围和版本证据校验。从 JSON 恢复的快照也会核对已提供的 d6s CLI 版本。保留 `reportVersion: 1`，判定方式见[如何读报告](./offline-comparison.md#如何读报告)。
+- `.env` 按 Node.js 规则解析。连接使用最终地址，不跟随重定向。加强 Manifest、预览与异常信息的凭据保护。
+- 仓库锁文件将 Ajv 的间接依赖 `fast-uri` 更新到 3.1.9。消费项目有独立的锁文件，升级后请核对自己的依赖审计结果。
+
 ## 3.2.0（2026-12-27）
 
 从 3.1.0 升级后，请重新执行 `dsk build`、`dsk build --check` 和 `dsk validate`。已有项目保留原配置。启用受管登记前先用 `dsk status` 和 `dsk resources adopt --dry-run` 核对实例。
@@ -50,7 +63,7 @@
 ### 文档与工程化
 
 - 文档按 `docs/user` 和 `docs/maintainer` 物理拆分，`dsk init` 改为从静态 Markdown 模板生成项目内 `dsk/docs`，不再写入仓库根 `docs/directus-schema-kit.md`。
-- 认证基线统一为 Node.js 22+、Directus 12.7.0 + SQLite；CI 集成矩阵同步为 12.7.0。
+- 认证基线统一为 Directus 12.7.0 + SQLite；CI 集成矩阵同步为 12.7.0。
 
 ## 2.3.0（2026-10-29）
 
@@ -72,7 +85,7 @@
 ### 文档与验证
 
 - `dsk init` 生成的 AI 规则（2.3.0 时为 `docs/directus-schema-kit.md`；v3.0 起改为 `dsk/docs/ai-guide.md` 静态模板）增加完整命令速查、日常流程、清理边界和安装包内 CLI 参考入口，供开发者及 AI 使用；同步更新 playground 示例，已有项目文档仍不自动覆盖。
-- 增加规划、执行、Reader、CLI 回归测试及 CI 中的隔离清理验收；Directus 12.5.1 + SQLite 临时实例已验证 singleton、必填用户外键、实际文件删除、原管理员密码登录和重复执行。11.x 新清理路径尚待独立真实实例验收。
+- 增加规划、执行、Reader、CLI 回归测试及 CI 中的隔离清理验收；Directus 12.5.1 + SQLite 临时实例已验证 singleton、必填用户外键、实际文件删除、原管理员密码登录和重复执行。
 
 ## 2.1.1（2026-10-27）
 

@@ -1,3 +1,4 @@
+import { safeErrorMessage } from './redaction.js'
 import type { ClearOperation, ClearResult, DirectusState, Manifest } from './types.js'
 
 export interface ClearWriter {
@@ -10,14 +11,14 @@ export function createClearPlan(manifest: Manifest, state: DirectusState): Clear
   const groups = new Set(declared.filter((item) => item.schema === null).map((item) => item.collection))
   const targets = new Set(declared.map((item) => item.collection))
   for (const collection of targets) {
-    if (collection.startsWith('directus_')) throw new Error(`禁止清理系统集合: ${collection}`)
+    if (/^directus_/i.test(collection)) throw new Error(`禁止清理系统集合: ${collection}`)
   }
   const existing = new Set(state.collections.map((item) => item.collection))
   const activeTargets = new Set([...targets].filter((item) => existing.has(item)))
   const fields = unique(state.relations
     .filter((item) => activeTargets.has(item.collection) || (item.related_collection !== null && activeTargets.has(item.related_collection)))
     .filter((item) => existing.has(item.collection))
-    .filter((item) => !item.collection.startsWith('directus_'))
+    .filter((item) => !/^directus_/i.test(item.collection))
     .map((item) => `${item.collection}.${item.field}`))
     .map((resource) => ({ resourceType: 'field' as const, resource }))
   const regular = [...activeTargets].filter((item) => !groups.has(item))
@@ -36,13 +37,11 @@ export async function executeClear(options: {
 }): Promise<ClearResult> {
   const operations = createClearPlan(options.manifest, options.state)
   const base = { clearVersion: 1 as const, operations, completed: [], failures: [] }
-  if (options.enabled === false) return { ...base, dryRun: true, status: 'blocked', reason: '项目配置已禁用 clear' }
+  if (options.enabled !== undefined && options.enabled !== true) return { ...base, dryRun: true, status: 'blocked', reason: '项目配置已禁用 clear' }
   if (options.authorize) {
-    const authorized = await options.authorize(operations)
-    if (!authorized) return { ...base, dryRun: true, status: 'planned', reason: '用户取消，未执行删除' }
-  } else {
-    if (!options.confirm) return { ...base, dryRun: true, status: 'planned' }
-  }
+    const authorized = await options.authorize(structuredClone(operations))
+    if (authorized !== true) return { ...base, dryRun: true, status: 'planned', reason: '用户取消，未执行删除' }
+  } else if (options.confirm !== true) return { ...base, dryRun: true, status: 'planned' }
 
   const completed: ClearOperation[] = []
   const failures: ClearResult['failures'] = []
@@ -54,7 +53,7 @@ export async function executeClear(options: {
       } else await options.writer.deleteCollection(operation.resource)
       completed.push(operation)
     } catch (error) {
-      failures.push({ ...operation, message: error instanceof Error ? error.message : String(error) })
+      failures.push({ ...operation, message: safeErrorMessage(error) })
     }
   }
   return { ...base, dryRun: false, status: failures.length ? 'failed' : 'success', completed, failures }

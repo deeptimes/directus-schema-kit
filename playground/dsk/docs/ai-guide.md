@@ -9,9 +9,15 @@
 3. 当前项目已有的 `dsk/schemas/`、`dsk/resources/` 和 `dsk/seeds/`。
 4. 安装包内的 `node_modules/@deeptimes/directus-schema-kit/docs/user/README.md`，以及 Schema DSL、Manifest 和 CLI 参考。
 
+## 使用原则
+
+1. **正式模型以代码为准。** `dsk/` 声明是正式业务数据模型的唯一来源。只在 Data Studio 创建的模型视为临时资源，需要保留的改动先回写 DSL。
+2. **本地开发环境可清理重建。** 临时模型和数据可能被删除。普通 `apply` 不自动删除未声明资源。执行清理前先预览并确认。
+3. **开发与生产隔离。** 开发实例不得使用生产凭据。消费项目调用 d6s 执行跨环境同步，DSK 只离线比较导出文件。存在差异、检查不完整或执行失败时停止发布，由开发者处理。
+
 ## CLI 快速参考
 
-在 Directus 项目根目录执行；连接实例需配置 `PUBLIC_URL` 和管理员的 `ADMIN_TOKEN`。
+DSK 3.2.1 要求 Node.js 26+ 和 Directus `>=12.8.0 <13` 正式版。在 Directus 项目根目录执行。连接实例需配置开发实例的 `PUBLIC_URL` 和管理员的 `ADMIN_TOKEN`。
 
 | 命令 | 用途与写入行为 |
 | --- | --- |
@@ -20,13 +26,14 @@
 | `pnpm dsk build [--check]` | 根据源码生成 Manifest；check 仅检查是否最新 |
 | `pnpm dsk validate` | 离线检查定义、Manifest 新鲜度和 Seed |
 | `pnpm dsk plan` | 只读比较代码声明与实例，查看待创建、更新和冲突项 |
+| `pnpm dsk status` | 只读检查本地 Schema、资源漂移和受管登记 |
 | `pnpm dsk bootstrap [--dry-run]` | 首次本地初始化：build、validate、apply Schema、resources apply；不执行 seed，不连接生产 |
 | `pnpm dsk apply [--dry-run]` | 应用安全的结构创建／更新；dry-run 只预览；conflict/dangerous 全量阻断 |
 | `pnpm dsk seed [path] [--dry-run] [--plan]` | 默认写入基础数据；dry-run 仅离线校验，plan 连接实例预览；两者互斥 |
 | `pnpm dsk resources apply [--dry-run] [--confirm-destructive]` | 同步 settings、目录、角色、策略、授权、权限、预设和翻译；显式 delete 还需 confirm-destructive |
 | `pnpm dsk clean [--dry-run] [--confirm] [--admin-user <id>]` | 清空全部自定义集合记录，保留结构、用户、权限和文件 |
 | `pnpm dsk reset [--dry-run] [--confirm] [--admin-user <id>]` | 完整清理业务环境，包括旧集合、普通用户、业务权限和上传文件 |
-| `pnpm dsk clear [--dry-run] [--confirm]` | 兼容旧行为：只删除代码声明的自定义集合结构和数据 |
+| `pnpm dsk clear [--dry-run] [--confirm]` | 删除声明的自定义集合及数据，也会删除其他自定义集合指向它们的关系字段 |
 
 Manifest 是 `build` 根据代码生成的执行清单，不需要手工维护。`clean`／`reset` 会检查实例中的全部自定义集合，包括已经从代码中移除的旧集合。
 
@@ -38,16 +45,18 @@ Manifest 是 `build` 根据代码生成的执行清单，不需要手工维护�
 
 ```bash
 pnpm dsk clean --dry-run   # 预览清空业务记录
+pnpm dsk clear --dry-run   # 核对声明集合和外部关系字段
 pnpm dsk reset --dry-run   # 预览完整清理，包含实际上传文件
 pnpm dsk reset             # 展示计划后确认，默认拒绝
 ```
 
 - `safety.environment` 必须显式为 `development`；在线命令默认只允许 loopback、`10/8`、`192.168/16` 和 `.local`，`172.16/12` 与公网默认拒绝，其他私网地址需在 `safety.allowedHosts` 显式加入。
-- 真实清理必须确认：交互输入 y，脚本添加 `--confirm`；`--dry-run` 与 `--confirm` 互斥。JSON／非交互模式未确认时仅返回计划。
-- 保留 settings、初始管理员账号密码及其授权链、系统 Public policy，以及 License 和运行配置。初始管理员通过 `ADMIN_EMAIL` 或 `--admin-user <id>` 识别；当前认证管理员始终保留。未指定初始管理员时，应使用该账号的 ADMIN_TOKEN。
-- settings、保留管理员或其他保留资源引用待删对象时，执行前阻断并说明；不会置空这些引用来绕过保护。reset 通过 Files API 删除已登记上传文件及实际存储，无法检查未登记的孤立存储对象。
-- 确认后重读检查计划变化；执行首项失败即停止并报告已完成项，不承诺事务回滚；完成后验证保留配置和管理员授权，重复执行安全。`safety.clearEnabled: false` 禁用清理。
-- 无法完整预检的引用、权限或 deployment 子项会阻断，不能把部分清理当成成功。
+- 先核对文本计划提示的目标实例和实际 `PUBLIC_URL`。私网地址也可能指向生产实例。`clear` 单独列出未声明集合中指向清理目标的外部关系字段。确认后将删除这些字段及其数据，保留未声明集合。
+- 真实清理须交互输入 `y` 或显式指定 `--confirm`。`--dry-run` 与 `--confirm` 互斥。JSON／非交互模式未确认时仅返回计划。
+- `clean` 和 `reset` 保留 Settings、初始管理员及其授权链、系统 Public policy、License 和运行配置。通过 `ADMIN_EMAIL` 或 `--admin-user <id>` 指定初始管理员，当前认证管理员始终保留。未指定时应使用初始管理员的 `ADMIN_TOKEN`。
+- `clean` 和 `reset` 遇到保护对象引用待删项，或无法完整预检引用、权限等信息时会阻断。确认后会重读计划，执行首项失败即停止并报告已完成项。
+- `reset` 遇到已配置的 deployment 会阻断。它通过 Files API 删除已登记的上传文件及实际存储，无法检查未登记的孤立文件。
+- `clear` 记录单项失败后继续其他删除。清理不保证事务回滚，失败时核对已完成项和实际状态。`safety.clearEnabled: false` 禁用清理。
 
 完整参数、退出码、JSON 契约和限制见安装包内的 [CLI 参考](../../node_modules/@deeptimes/directus-schema-kit/docs/user/cli-reference.md)；包文档入口位于 `../../node_modules/@deeptimes/directus-schema-kit/docs/user/README.md`。
 
@@ -116,9 +125,9 @@ const blogTags = collection({ name: 'blog_tags', label: '博客标签', group: '
 - 硬编码 Directus role、policy、user 等系统资源 UUID。
 - 声明 Flow、Operation、Dashboard、Panel，当前版本不支持。
 
-## Directus 11 / 12 兼容与开发边界
+## Directus 兼容与开发边界
 
-- 使用 Node.js 22+；当前认证基线为 Directus 12.7.0 + SQLite；不能把版本准入等同于所有数据库和 Studio 行为已认证。
+- 当前仅验证 Directus 12.8.0（PostgreSQL 18.7 / SQLite）。官方 d6s 推荐固定 `@directus/cli@12.5.2`。详见[兼容性](../../node_modules/@deeptimes/directus-schema-kit/docs/user/compatibility.md)。
 - DSK 通过 Directus API 工作；连接配置使用项目环境中的 `PUBLIC_URL`、`ADMIN_TOKEN`，仅用于本地或私网开发实例。
 - v12 自定义权限过滤、字段限制、validation 和 presets 依赖 `custom_permission_rules_enabled`。资源同步（包括 dry-run）会检查实际服务许可；未启用或查询失败时停止，不得删除规则绕过限制。
 - 无自定义规则的全字段 permission 应明确声明 `fields: ['*']`；不要把缺省 fields 当作不受许可限制。

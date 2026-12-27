@@ -1,6 +1,6 @@
 # 开发文档
 
-工具定位、安装和基本用法见 [README](../README.md)。本文档区分使用 DSK 的用户 / AI 入口和维护者文档。
+DSK 3.2.1 要求 Node.js 26+ 和 Directus `>=12.8.0 <13` 正式版。首次接入请先阅读[使用原则](../README.md#使用原则)和[开发环境清理](./user/cli-reference.md#开发环境清理)，再按 [README](../README.md#项目内使用) 安装。
 
 ## 用户 / AI 入口
 
@@ -18,7 +18,7 @@
 ## 维护者文档
 
 - [维护者文档入口](./maintainer/README.md)：发布、实现和测试文档的索引。
-- [Roadmap 与产品边界](./maintainer/roadmap.md)：当前交付范围、v3.1 / v3.2 目标和验收基线。
+- [Roadmap 与产品边界](./maintainer/roadmap.md)：3.2.x 维护范围、消费项目职责和验收基线。
 - [DSK 实现与验收](./maintainer/development.md)：模块职责、结果契约、测试和发布检查。
 - [v3 测试计划](./maintainer/v3-test-plan.md)：Directus 系统模型资源的本地矩阵和跨环境测试矩阵。
 - [历史需求](./maintainer/requests/README.md)：已实现需求的原始记录与验收参考。

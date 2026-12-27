@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstat, readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { DskError } from './errors.js'
+import { isSupportedDirectusVersion } from './project.js'
 import { completeIdentity, isResourceId, object, resourceOrder } from './resource-match.js'
 import type { DirectusSnapshot, ReadD6sSnapshotOptions, ResourceRecord as Row, ResourceType } from './types.js'
 
@@ -15,6 +16,22 @@ function name(value: unknown): value is string {
 
 function names(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(name) && new Set(value).size === value.length
+}
+
+function validCoverage(value: unknown): boolean {
+  return object(value) && (value.schema === false || value.schema === 'all' || (names(value.schema) && value.schema.length > 0))
+    && (value.excludeCollections === undefined || names(value.excludeCollections))
+    && names(value.resources) && value.resources.every(item => resourceOrder.some(type => type === item))
+}
+
+export function supportedCliVersion(version: unknown): boolean {
+  return version === undefined || version === '12.5.1' || version === '12.5.2'
+}
+
+export function supportedSchemaHeader(directus: unknown, vendor: unknown, version: unknown): boolean {
+  return isSupportedDirectusVersion(directus)
+    && name(vendor) && ['mysql', 'postgres', 'cockroachdb', 'sqlite', 'oracle', 'mssql', 'redshift'].includes(vendor)
+    && (version === 1 || version === 2)
 }
 
 function incompleteList(value: unknown): value is string[] {
@@ -116,9 +133,50 @@ function validSchemaItem(row: unknown, collection: string): row is Row {
     && consistent(row.meta, { collection }) && consistent(row.schema, { table: collection })
 }
 
+function validCollection(row: unknown, collection: string): row is Row {
+  return validSchemaItem(row, collection) && consistent(row.schema, { name: collection })
+}
+
 function validField(row: unknown, collection: string): row is Row & { field: string } {
   return validSchemaItem(row, collection) && name(row.field)
     && consistent(row.meta, { field: row.field }) && consistent(row.schema, { name: row.field })
+}
+
+function validRelation(row: unknown, collection: string): row is Row & { field: string; related_collection: string | null } {
+  return validSchemaItem(row, collection) && name(row.field) && (row.related_collection === null || name(row.related_collection))
+    && consistent(row.meta, { many_collection: collection, many_field: row.field, one_collection: row.related_collection })
+    && consistent(row.schema, { column: row.field, foreign_key_table: row.related_collection })
+}
+
+// 字段和关系可能各自携带外键信息。仅核对实际提供的重复属性，不能用一侧覆盖另一侧的矛盾值。
+function consistentForeignKeys(schema: NonNullable<DirectusSnapshot['schema']>): boolean {
+  const fields = new Map(schema.fields.map(row => [row.collection + '.' + row.field, row.schema]))
+  return schema.relations.every(row => {
+    const field = fields.get(row.collection + '.' + row.field)
+    if (!object(field)) return true
+    if (field.foreign_key_table != null && (field.foreign_key_table !== row.related_collection || row.schema == null)) return false
+    if (!object(row.schema)) return true
+    const relation = row.schema
+    return ['foreign_key_table', 'foreign_key_column', 'foreign_key_schema'].every(key =>
+      !Object.hasOwn(field, key) || !Object.hasOwn(relation, key) || field[key] === relation[key])
+  })
+}
+
+// compareSnapshot 也可接收从 JSON 恢复的快照，不能只依靠调用方的 TypeScript 类型。
+export function validSnapshotShape(snapshot: DirectusSnapshot): boolean {
+  const { resources, metadata, diagnostics, schema } = snapshot
+  if (!object(resources) || !validCoverage(metadata?.coverage) || !Array.isArray(diagnostics)
+    || resourceOrder.some(type => Array.isArray(resources[type]) && !resources[type].every(object))
+    || diagnostics.some(item => !object(item) || typeof item.blocking !== 'boolean'
+      || !name(item.resource) || !name(item.code) || typeof item.message !== 'string')) return false
+  if (schema === undefined) return true
+  return object(schema)
+    && Array.isArray(schema.collections) && schema.collections.every(row => name(row?.collection) && validCollection(row, row.collection))
+    && Array.isArray(schema.fields) && schema.fields.every(row => name(row?.collection) && name(row.type) && validField(row, row.collection))
+    && Array.isArray(schema.relations) && schema.relations.every(row => name(row?.collection) && validRelation(row, row.collection))
+    && (schema.systemFields === undefined || (Array.isArray(schema.systemFields) && schema.systemFields.every(row =>
+      name(row?.collection) && name(row.field) && typeof row.schema?.is_indexed === 'boolean')))
+    && consistentForeignKeys(schema)
 }
 
 function appendSchema(schema: Schema, file: Row): boolean {
@@ -127,7 +185,7 @@ function appendSchema(schema: Schema, file: Row): boolean {
   if (definition === null) {
     if (!collection.startsWith('directus_')) return false
   } else {
-    if (!validSchemaItem(definition, collection) || !consistent(definition.schema, { name: collection })) return false
+    if (!validCollection(definition, collection)) return false
     // Directus 只导出 schema.name，分组的 schema: null 会被省略。
     if (definition.schema == null && (fields.length || systemFields.length || relations.length)) return false
     if (definition.schema === undefined && (!object(definition.meta) || definition.meta.collection !== collection)) return false
@@ -147,10 +205,7 @@ function appendSchema(schema: Schema, file: Row): boolean {
   }
   const relationNames = new Set<string>()
   for (const row of relations) {
-    if (!validSchemaItem(row, collection) || !name(row.field) || !fieldNames.has(row.field) || relationNames.has(row.field)
-      || !(row.related_collection === null || name(row.related_collection))
-      || !consistent(row.meta, { many_collection: collection, many_field: row.field, one_collection: row.related_collection })
-      || !consistent(row.schema, { column: row.field, foreign_key_table: row.related_collection })) return false
+    if (!validRelation(row, collection) || !fieldNames.has(row.field) || relationNames.has(row.field)) return false
     relationNames.add(row.field)
     schema.relations.push({ ...row, collection, field: row.field, related_collection: row.related_collection })
   }
@@ -161,20 +216,24 @@ function hasMissingReference(schema: Schema): boolean {
   const collections = new Set(schema.collections.map((row) => row.collection))
   const missing = (key: unknown) => name(key) && !key.startsWith('directus_') && !collections.has(key)
   if (schema.collections.some((row) => object(row.meta) && missing(row.meta.group))) return true
-  const fields = new Set(schema.fields.map((row) => row.collection + '.' + row.field))
+  const fields = new Map(schema.fields.map((row) => [row.collection + '.' + row.field, row.type]))
   const aliases = new Set<string>()
   for (const row of schema.relations) {
     if (missing(row.related_collection)) return true
-    if (!object(row.meta)) continue
+    if (!object(row.meta)) {
+      if (row.related_collection === null) return true
+      continue
+    }
     for (const field of [row.meta.junction_field, row.meta.one_collection_field, row.meta.sort_field]) {
       if (field != null && (!name(field) || !fields.has(row.collection + '.' + field))) return true
     }
     const { one_allowed_collections: allowed, one_field: alias } = row.meta
     if (row.related_collection === null) {
-      if (!names(allowed) || !allowed.length || allowed.some(missing)) return true
-    } else if (name(alias)) {
+      if (!name(row.meta.one_collection_field) || !names(allowed) || !allowed.length || allowed.some(missing)) return true
+    } else if (alias != null) {
+      if (!name(alias)) return true
       const key = row.related_collection + '.' + alias
-      if (!fields.has(key)) return true
+      if (fields.get(key) !== 'alias') return true
       aliases.add(key)
     }
   }
@@ -191,9 +250,10 @@ async function readSchema(directory: string, snapshot: DirectusSnapshot, report?
   const store = await readManifest(directory, 'schema', snapshot)
   if (!store) return
   const header = store.meta.snapshot
-  if (!object(header) || !name(header.directus) || !/^12\.\d+\.\d+$/.test(header.directus)
-    || !name(header.vendor) || !['mysql', 'postgres', 'cockroachdb', 'sqlite', 'oracle', 'mssql', 'redshift'].includes(header.vendor)
-    || (header.version !== 1 && header.version !== 2)) {
+  if (object(header) && header.directus !== undefined && !isSupportedDirectusVersion(header.directus)) {
+    return issue(snapshot, 'snapshot', 'UNSUPPORTED_FORMAT', '不支持此 Directus 服务版本')
+  }
+  if (!object(header) || !supportedSchemaHeader(header.directus, header.vendor, header.version)) {
     return issue(snapshot, 'schema', 'UNSUPPORTED_FORMAT', 'Schema 快照版本、Directus 版本或数据库 vendor 无效或不受支持')
   }
   // scope pull 可保留上一次全量快照的 version: 1 和范围外文件，不能仅凭版本判断全量。
@@ -223,6 +283,7 @@ async function readSchema(directory: string, snapshot: DirectusSnapshot, report?
       return issue(snapshot, 'schema', 'INVALID_SCHEMA_FILE', 'Schema 文件缺失、格式无效、集合不符、字段或关系重复')
     }
   }
+  if (!consistentForeignKeys(schema)) return issue(snapshot, 'schema', 'INVALID_SCHEMA_FILE', '字段与关系的外键目标不一致')
   const unresolved = hasMissingReference(schema)
   if (unresolved) issue(snapshot, 'schema', 'UNRESOLVED_REFERENCE', 'Schema 缺少分组、关系目标、引用字段或对应的 alias')
   if (report) {
@@ -315,7 +376,7 @@ export async function readD6sSnapshot(options: ReadD6sSnapshotOptions): Promise<
   const snapshot: DirectusSnapshot = {
     resources: {}, metadata: { coverage: { schema: false, resources: [] } }, diagnostics: [],
   }
-  if (metadata?.cliVersion !== undefined && !['12.5.1', '12.5.2'].includes(metadata.cliVersion)) {
+  if (!supportedCliVersion(metadata?.cliVersion)) {
     issue(snapshot, 'snapshot', 'UNSUPPORTED_FORMAT', '不支持此 d6s CLI 版本')
     return snapshot
   }

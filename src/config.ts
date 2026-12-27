@@ -85,8 +85,8 @@ export function loadConfig(projectRoot: string, customPath?: string): LoadedConf
   let value: unknown
   try {
     value = JSON.parse(readFileSync(configPath, 'utf8'))
-  } catch (error) {
-    throw new DskError(`配置文件不是有效 JSON: ${configPath}`, 'CONFIG_ERROR', [error instanceof Error ? error.message : String(error)])
+  } catch {
+    throw new DskError(`配置文件不是有效 JSON: ${configPath}`, 'CONFIG_ERROR')
   }
 
   const ajv = new Ajv({ allErrors: true, strict: true })

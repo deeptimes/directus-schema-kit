@@ -6,8 +6,10 @@ import path from 'node:path'
 import process from 'node:process'
 import { Command } from 'commander'
 import { applyCommand, bootstrapCommand, buildCommand, clearCommand, cleanupCommand, doctorCommand, initCommand, planCommand, resourcesAdoptCommand, resourcesApplyCommand, seedCommand, statusCommand, validateCommand, type CommandContext } from './commands.js'
+import { safeErrorMessage } from './redaction.js'
 import { DskError } from './errors.js'
 import type { CleanupPlan } from './cleanup.js'
+import type { ClearOperation } from './types.js'
 
 const packageJsonPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json')
 const packageVersion = (JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { version: string }).version
@@ -182,7 +184,7 @@ resources.command('apply')
   })
 
 program.command('clear')
-  .description('规划或清理 Manifest 声明的全部自定义集合')
+  .description('清理声明的自定义集合及相关字段，含其他自定义集合指向它们的关系字段')
   .option('--dry-run', '只输出删除计划，不进行交互')
   .option('--confirm', '非交互执行真实删除')
   .action(async (options: { dryRun?: boolean; confirm?: boolean }) => {
@@ -190,20 +192,27 @@ program.command('clear')
       throw new DskError('--dry-run 不能与 --confirm 同时使用', 'CONFIG_ERROR')
     }
     const interactive = !options.dryRun && !options.confirm && textFormat() && process.stdin.isTTY === true && process.stdout.isTTY === true
+    let externalFields: ReadonlyMap<string, string> = new Map()
     let planDisplayed = false
     const result = await clearCommand(commandContext(), {
       confirm: options.confirm ?? false,
-      ...(interactive ? {
+      ...(textFormat() ? {
+        onTarget(origin, fields) {
+          printCleanupTarget(origin)
+          externalFields = fields
+        },
+      } : {}),
+      ...(interactive || (textFormat() && options.confirm === true) ? {
         authorize: async (operations) => {
-          printClearPlan(operations)
+          printClearPlan(operations, externalFields)
           planDisplayed = true
-          return confirmClear()
+          return interactive ? confirmClear() : options.confirm === true
         },
       } : {}),
     })
     output({ command: 'clear', ok: result.status === 'planned' || result.status === 'success', ...result }, () => {
+      if (!planDisplayed) printClearPlan(result.operations, externalFields)
       console.log(`Clear：${result.status}${result.dryRun ? ' (dry-run)' : ''}`)
-      if (!planDisplayed) for (const item of result.operations) console.log(`  delete ${item.resourceType} ${item.resource}`)
       if (result.reason) console.error(result.status === 'blocked' ? `阻断：${result.reason}` : result.reason)
       for (const failure of result.failures) console.error(`失败 ${failure.resource}: ${failure.message}`)
     })
@@ -225,6 +234,7 @@ for (const [name, mode, description] of [
       let displayed = false
       const result = await cleanupCommand(commandContext(), {
         mode, ...options,
+        ...(textFormat() ? { onTarget: printCleanupTarget } : {}),
         ...(interactive ? { authorize: async (plan: CleanupPlan) => {
           printCleanupPlan(plan)
           displayed = true
@@ -252,10 +262,10 @@ program.showHelpAfterError()
 try {
   await program.parseAsync(process.argv)
 } catch (error) {
-  const details = error instanceof DskError ? error.details : []
+  const details = error instanceof DskError ? error.details.map(safeErrorMessage) : []
   const payload = {
     ok: false, code: error instanceof DskError ? error.code : 'INTERNAL_ERROR',
-    message: error instanceof Error ? error.message : String(error), details,
+    message: safeErrorMessage(error), details,
     ...(inspectionCommand ? { command: inspectionCommand, reportVersion: 1, blocked: true, complete: false } : {}),
   }
   if (program.opts<{ format: string }>().format === 'json') console.log(JSON.stringify(payload))
@@ -311,18 +321,28 @@ function printCleanupPlan(plan: CleanupPlan): void {
   console.log('License、环境配置和 Directus 系统表保留；不执行 bootstrap。')
 }
 
-function printClearPlan(operations: readonly { resourceType: 'field' | 'collection'; resource: string }[]): void {
-  console.log('Clear 全部自定义 Schema 删除计划：')
+function printCleanupTarget(origin: string): void {
+  console.log(`目标实例：${origin}（仅限本地开发，请核对地址）`)
+}
+
+function printClearPlan(operations: readonly ClearOperation[], externalFields: ReadonlyMap<string, string>): void {
+  console.log('Clear 删除计划：')
   for (const item of operations) console.log(`  delete ${item.resourceType} ${item.resource}`)
   const fields = operations.filter((item) => item.resourceType === 'field').length
   const collections = operations.length - fields
   console.log(`汇总：${fields} 个关系字段，${collections} 个集合`)
+  // 只标注实际计划中的字段，排除系统集合及未参与本次清理的引用。
+  const external = operations.filter(item => item.resourceType === 'field' && externalFields.has(item.resource))
+  if (external.length) {
+    console.log(`警告：以下 ${external.length} 个外部关系字段及其数据将被删除，所在的未声明集合保留。`)
+    for (const { resource } of external) console.log(`  ${resource} → ${externalFields.get(resource)}`)
+  }
 }
 
 async function confirmClear(): Promise<boolean> {
   const prompt = createInterface({ input: process.stdin, output: process.stdout })
   try {
-    const answer = await prompt.question('即将清理 Manifest 声明的全部自定义集合，此操作无法自动恢复。是否继续？(y/N) ')
+    const answer = await prompt.question('即将删除以上集合和关系字段，此操作无法自动恢复。是否继续？(y/N) ')
     return /^(y|yes)$/i.test(answer.trim())
   } finally {
     prompt.close()

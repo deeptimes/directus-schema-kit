@@ -294,6 +294,7 @@ export async function statusCommand(context: CommandContext) {
 export async function clearCommand(context: CommandContext, options: {
   confirm?: boolean
   authorize?: (operations: readonly ClearOperation[]) => Promise<boolean>
+  onTarget?: (origin: string, externalFields: ReadonlyMap<string, string>) => void
 }): Promise<ClearResult> {
   const project = discoverDirectusProject(context.cwd)
   const loaded = loadConfig(project.root, context.configPath)
@@ -302,6 +303,16 @@ export async function clearCommand(context: CommandContext, options: {
   const reader = new DirectusReader(connection.url, connection.token)
   const writer = new DirectusWriter(connection.url, connection.token)
   const state = await reader.readState()
+  if (options.onTarget) {
+    const declared = new Set(validated.manifest.collections.map(row => row.collection))
+    const externalFields = new Map<string, string>()
+    for (const { collection, field, related_collection } of state.relations) {
+      if (!declared.has(collection) && related_collection && declared.has(related_collection)) {
+        externalFields.set(`${collection}.${field}`, related_collection)
+      }
+    }
+    options.onTarget(new URL(connection.url).origin, externalFields)
+  }
   return executeClear({
     manifest: validated.manifest,
     state,
@@ -318,12 +329,14 @@ export async function cleanupCommand(context: CommandContext, options: {
   confirm?: boolean
   adminUser?: string
   authorize?: (plan: CleanupPlan) => Promise<boolean>
+  onTarget?: (origin: string) => void
 }): Promise<CleanupResult> {
   if (options.dryRun && options.confirm) throw new DskError('--dry-run 不能与 --confirm 同时使用', 'CONFIG_ERROR')
   const project = discoverDirectusProject(context.cwd)
   const loaded = loadConfig(project.root, context.configPath)
   const validated = await validateWorkspace({ config: loaded.config, configDirectory: loaded.directory, projectRoot: project.root })
   const connection = directusConnection(loaded.config, loaded.directory)
+  options.onTarget?.(new URL(connection.url).origin)
   const environment = loadProjectEnvironment(loaded.config, loaded.directory)
   const reader = new DirectusReader(connection.url, connection.token)
   const first = await readCleanupSnapshot(reader, options.mode)
